@@ -68,6 +68,44 @@ def collect_project_files() -> list[tuple[str, bytes, str]]:
     return result
 
 
+def build_extractor_ps_encoded() -> str:
+    ps = """$ErrorActionPreference = 'Stop'
+$batPath = $env:MEMOR_BAT_PATH
+$buildDir = $env:MEMOR_BUILD_DIR
+$lines = [System.IO.File]::ReadAllLines($batPath)
+$start = [Array]::IndexOf($lines, ':::PAYLOAD_START:::') + 1
+$end = [Array]::IndexOf($lines, ':::PAYLOAD_END:::')
+if ($start -le 0 -or $end -le $start) {
+  throw 'Embedded payload markers missing'
+}
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+for ($i = $start; $i -lt $end; $i++) {
+  $line = $lines[$i]
+  if ([string]::IsNullOrWhiteSpace($line)) { continue }
+  $parts = $line.Split('|', 3)
+  $rel = $parts[0]
+  $expected = $parts[1]
+  $b64 = $parts[2]
+  $dest = Join-Path $buildDir ($rel -replace '/', '\\')
+  $parent = Split-Path $dest -Parent
+  if (-not (Test-Path -LiteralPath $parent)) {
+    New-Item -ItemType Directory -Force -Path $parent | Out-Null
+  }
+  $bytes = [Convert]::FromBase64String($b64)
+  $writeFile = $true
+  if (Test-Path -LiteralPath $dest) {
+    $existing = [System.IO.File]::ReadAllBytes($dest)
+    $hash = ([BitConverter]::ToString($sha256.ComputeHash($existing))).Replace('-', '').ToLower()
+    if ($hash -eq $expected) { $writeFile = $false }
+  }
+  if ($writeFile) {
+    [System.IO.File]::WriteAllBytes($dest, $bytes)
+  }
+}
+"""
+    return base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+
+
 def build_bat_content() -> str:
     entries = collect_project_files()
     payload_lines = []
@@ -76,14 +114,16 @@ def build_bat_content() -> str:
         payload_lines.append(f"{rel}|{sha}|{b64}")
 
     payload_block = "\n".join(payload_lines)
+    encoded_ps = build_extractor_ps_encoded()
 
     bat = f"""@echo off
-setlocal EnableExtensions EnableDelayedExpansion
+setlocal EnableExtensions
 title Memor - Portable Windows Builder
 
 set "BUILD_DIR=%TEMP%\\memor_tauri_build"
 set "DOWNLOADS_DIR=%USERPROFILE%\\Downloads"
-set "PAYLOAD_PS=%BUILD_DIR%\\_extract_payload.ps1"
+set "MEMOR_BAT_PATH=%~f0"
+set "MEMOR_BUILD_DIR=%BUILD_DIR%"
 
 echo ================================================================
 echo Memor - Portable Tauri v2 Windows Builder
@@ -92,30 +132,7 @@ echo Target build directory: %BUILD_DIR%
 
 if not exist "%BUILD_DIR%" mkdir "%BUILD_DIR%"
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$batPath = '%~f0';" ^
-  "$lines = [System.IO.File]::ReadAllLines($batPath);" ^
-  "$start = [Array]::IndexOf($lines, ':::PAYLOAD_START:::') + 1;" ^
-  "$end = [Array]::IndexOf($lines, ':::PAYLOAD_END:::');" ^
-  "if ($start -le 0 -or $end -le $start) {{ throw 'Embedded payload markers missing'; }}" ^
-  "$sha256 = [System.Security.Cryptography.SHA256]::Create();" ^
-  "for ($i = $start; $i -lt $end; $i++) {{" ^
-  "  $line = $lines[$i];" ^
-  "  if ([string]::IsNullOrWhiteSpace($line)) {{ continue }};" ^
-  "  $parts = $line.Split('|', 3);" ^
-  "  $rel = $parts[0]; $expected = $parts[1]; $b64 = $parts[2];" ^
-  "  $dest = Join-Path '%BUILD_DIR%' ($rel -replace '/', '\\');" ^
-  "  $parent = Split-Path $dest -Parent;" ^
-  "  if (!(Test-Path $parent)) {{ New-Item -ItemType Directory -Force -Path $parent | Out-Null }};" ^
-  "  $bytes = [Convert]::FromBase64String($b64);" ^
-  "  $writeFile = $true;" ^
-  "  if (Test-Path $dest) {{" ^
-  "    $existing = [System.IO.File]::ReadAllBytes($dest);" ^
-  "    $hash = ([BitConverter]::ToString($sha256.ComputeHash($existing))).Replace('-', '').ToLower();" ^
-  "    if ($hash -eq $expected) {{ $writeFile = $false }}" ^
-  "  }}" ^
-  "  if ($writeFile) {{ [System.IO.File]::WriteAllBytes($dest, $bytes) }}" ^
-  "}}"
+powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded_ps}
 if errorlevel 1 (
   echo [ERROR] Failed extracting embedded project files.
   pause
