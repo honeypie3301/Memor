@@ -5,13 +5,114 @@
   }
   window.__memorSightRuntimeId = runtimeId;
 
-  function classifyControlState(signals) {
+  function extractReadableText(root) {
+    if (!root) return '';
+    const children = root.childNodes;
+    if (!children || children.length === 0) {
+      return String(root.textContent || '').replace(/\s+/g, ' ').trim();
+    }
+
+    let out = '';
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        out += node.nodeValue || '';
+        return;
+      }
+      if (node.nodeType === 1) {
+        const tag = (node.tagName || '').toUpperCase();
+        if (tag === 'IMG') {
+          const alt = typeof node.getAttribute === 'function' ? node.getAttribute('alt') : '';
+          if (alt) out += alt;
+          return;
+        }
+        if (tag === 'BR') {
+          out += ' ';
+          return;
+        }
+        const list = node.childNodes;
+        if (list && list.length > 0) {
+          for (let i = 0; i < list.length; i++) {
+            walk(list[i]);
+          }
+          return;
+        }
+        if (node.textContent) {
+          out += node.textContent;
+        }
+      }
+    };
+
+    walk(root);
+    return out.replace(/\s+/g, ' ').trim() || String(root.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function queryFirstNonEmptyText(container, selectors) {
+    if (!container || typeof container.querySelectorAll !== 'function') {
+      if (container && typeof container.querySelector === 'function') {
+        for (const sel of selectors) {
+          const el = container.querySelector(sel);
+          const txt = extractReadableText(el);
+          if (txt) return txt;
+        }
+      }
+      return '';
+    }
+    for (const sel of selectors) {
+      const nodes = container.querySelectorAll(sel);
+      if (nodes && nodes.length > 0) {
+        for (const el of nodes) {
+          const txt = extractReadableText(el);
+          if (txt) return txt;
+        }
+      } else if (typeof container.querySelector === 'function') {
+        const el = container.querySelector(sel);
+        const txt = extractReadableText(el);
+        if (txt) return txt;
+      }
+    }
+    return '';
+  }
+
+  function resolveTransitionEventType(beforeState, afterState) {
+    if (!beforeState || !afterState) return null;
+    if (beforeState.category !== afterState.category) return null;
+    if (beforeState.active === afterState.active) return null;
+
+    if (afterState.category === 'like') {
+      return afterState.active ? 'like' : 'unlike';
+    }
+    if (afterState.category === 'dislike') {
+      return afterState.active ? 'dislike' : 'undislike';
+    }
+    if (afterState.category === 'bookmark') {
+      return afterState.active ? 'bookmark' : 'unbookmark';
+    }
+    if (afterState.category === 'follow') {
+      return afterState.active ? 'follow' : 'unfollow';
+    }
+    return null;
+  }
+
+  function detectBrowserName(userAgent) {
+    const ua = (userAgent || '').toLowerCase();
+    if (ua.includes('opr/') || ua.includes('opera')) {
+      if (ua.includes('gx') || ua.includes('opera gx')) return 'opera_gx';
+      return 'opera';
+    }
+    if (ua.includes('edg/')) return 'edge';
+    if (ua.includes('firefox/')) return 'firefox';
+    if (ua.includes('chrome/')) return 'chrome';
+    return 'chromium';
+  }
+
+  // ---- X (Twitter) helpers ----
+  function classifyXControlState(signals) {
     const testId = (signals.dataTestId || '').toLowerCase();
     const ariaLabel = (signals.ariaLabel || '').toLowerCase();
     const text = (signals.textContent || '').toLowerCase().trim();
     const ariaPressed = signals.ariaPressed;
 
-    // Like / Unlike
     if (testId === 'unlike') {
       return { category: 'like', active: true, signal: 'testid:unlike' };
     }
@@ -28,7 +129,6 @@
       return { category: 'like', active: false, signal: 'aria:like' };
     }
 
-    // Bookmark / Remove Bookmark
     if (testId === 'removebookmark') {
       return { category: 'bookmark', active: true, signal: 'testid:removeBookmark' };
     }
@@ -45,7 +145,6 @@
       return { category: 'bookmark', active: false, signal: 'aria:bookmark' };
     }
 
-    // Follow / Unfollow
     if (testId.endsWith('-unfollow') || testId === 'unfollow') {
       return { category: 'follow', active: true, signal: 'testid:unfollow' };
     }
@@ -65,24 +164,7 @@
     return null;
   }
 
-  function resolveTransitionEventType(beforeState, afterState) {
-    if (!beforeState || !afterState) return null;
-    if (beforeState.category !== afterState.category) return null;
-    if (beforeState.active === afterState.active) return null;
-
-    if (afterState.category === 'like') {
-      return afterState.active ? 'like' : 'unlike';
-    }
-    if (afterState.category === 'bookmark') {
-      return afterState.active ? 'bookmark' : 'unbookmark';
-    }
-    if (afterState.category === 'follow') {
-      return afterState.active ? 'follow' : 'unfollow';
-    }
-    return null;
-  }
-
-  function parseStatusUrl(href) {
+  function parseXStatusUrl(href) {
     if (!href || typeof href !== 'string') return { postId: null, postUrl: null, handle: null };
     const match =
       /https?:\/\/(?:x|twitter)\.com\/([A-Za-z0-9_]{1,30})\/status\/(\d+)/i.exec(href) ||
@@ -97,28 +179,656 @@
     };
   }
 
-  function detectBrowserName(userAgent) {
-    const ua = (userAgent || '').toLowerCase();
-    if (ua.includes('opr/') || ua.includes('opera')) {
-      if (ua.includes('gx') || ua.includes('opera gx')) return 'opera_gx';
-      return 'opera';
-    }
-    if (ua.includes('edg/')) return 'edge';
-    if (ua.includes('firefox/')) return 'firefox';
-    if (ua.includes('chrome/')) return 'chrome';
-    return 'chromium';
+  function readXLoggedInAccount() {
+    const switcher = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
+    if (!switcher) return { accountUsername: null, accountDisplayName: null };
+    const text = (switcher.textContent || '').trim();
+    const handleMatch = /@([A-Za-z0-9_]{1,30})/.exec(text);
+    const accountUsername = handleMatch ? handleMatch[1] : null;
+    const accountDisplayName = accountUsername
+      ? text.replace(`@${accountUsername}`, '').trim() || null
+      : null;
+    return { accountUsername, accountDisplayName };
   }
 
-  const EXACT_TESTID_SELECTOR =
-    '[data-testid="like"], [data-testid="unlike"], [data-testid="bookmark"], [data-testid="removeBookmark"], [data-testid$="-follow"], [data-testid$="-unfollow"], [data-testid="follow"], [data-testid="unfollow"]';
+  function findXTweetContainer(control) {
+    const direct = control.closest?.('article[data-testid="tweet"], article') || null;
+    if (direct) return direct;
 
-  const CATEGORY_SELECTORS = {
-    like: '[data-testid="unlike"], [data-testid="like"]',
-    bookmark: '[data-testid="removeBookmark"], [data-testid="bookmark"]',
-    follow: '[data-testid$="-unfollow"], [data-testid$="-follow"], [data-testid="unfollow"], [data-testid="follow"]',
-  };
+    const modal =
+      control.closest?.('[aria-modal="true"]') ||
+      (typeof document.querySelector === 'function' ? document.querySelector('[aria-modal="true"]') : null);
+    if (modal && typeof modal.querySelector === 'function') {
+      const inModal = modal.querySelector('article[data-testid="tweet"], article');
+      if (inModal) return inModal;
+    }
+
+    const urlInfo = parseXStatusUrl(window.location.pathname || '');
+    if (urlInfo.postId && typeof document.querySelectorAll === 'function') {
+      const articles = document.querySelectorAll('article[data-testid="tweet"]');
+      for (const art of articles) {
+        if (typeof art.querySelector === 'function' && art.querySelector(`a[href*="/status/${urlInfo.postId}"]`)) {
+          return art;
+        }
+      }
+      if (articles.length > 0) {
+        return articles[0];
+      }
+    }
+
+    return modal || null;
+  }
+
+  function extractXContainerText(container) {
+    if (!container) return null;
+    const primary = queryFirstNonEmptyText(container, [
+      '[data-testid="tweetText"]',
+      '[data-testid="twitter-article-title"]',
+      '[data-testid="twitterArticleRichTextView"]',
+      '[data-testid="card.layoutLarge.detail"]',
+      '[data-testid="card.layoutSmall.detail"]',
+      '[data-testid="card.wrapper"]',
+      '[data-testid="cardPoll"]',
+    ]);
+    if (primary) return primary;
+
+    if (typeof container.querySelectorAll === 'function') {
+      const imgs = container.querySelectorAll('[data-testid="tweetPhoto"] img[alt], img[alt]');
+      for (const img of imgs) {
+        const alt = (img.getAttribute?.('alt') || '').trim();
+        if (alt && !/^(image|photo|video|gif|embedded video|avatar|profile picture)$/i.test(alt)) {
+          return `[Media] ${alt}`;
+        }
+      }
+    }
+    return null;
+  }
+
+  function extractXPostMetadata(control) {
+    const article = findXTweetContainer(control);
+    if (!article) {
+      const urlInfo = parseXStatusUrl(window.location.pathname);
+      return {
+        postId: urlInfo.postId,
+        postUrl: urlInfo.postUrl,
+        postText: null,
+        postAuthorHandle: urlInfo.handle,
+        postAuthorName: null,
+        hasMedia: false,
+        quotedPostUrl: null,
+      };
+    }
+
+    diagnostics.tweetContainersSeen++;
+
+    let postId = null;
+    let postUrl = null;
+    let postAuthorHandle = null;
+    let quotedPostUrl = null;
+
+    const links = typeof article.querySelectorAll === 'function' ? article.querySelectorAll('a[href*="/status/"]') : [];
+    let fallbackInfo = null;
+    const distinctStatusUrls = [];
+    for (const a of links) {
+      const href = a.getAttribute('href') || '';
+      const info = parseXStatusUrl(href);
+      if (!info.postId) continue;
+      if (info.postUrl && !distinctStatusUrls.some((x) => x.postId === info.postId)) {
+        distinctStatusUrls.push(info);
+      }
+      if (!postId && typeof a.querySelector === 'function' && a.querySelector('time')) {
+        postId = info.postId;
+        postUrl = info.postUrl;
+        postAuthorHandle = info.handle;
+      }
+      if (!fallbackInfo) {
+        fallbackInfo = info;
+      }
+    }
+    if (!postId && fallbackInfo) {
+      postId = fallbackInfo.postId;
+      postUrl = fallbackInfo.postUrl;
+      postAuthorHandle = fallbackInfo.handle;
+    }
+    if (!postId) {
+      const urlInfo = parseXStatusUrl(window.location.pathname);
+      postId = urlInfo.postId;
+      postUrl = urlInfo.postUrl;
+      postAuthorHandle = urlInfo.handle;
+    }
+
+    const quotedMatch = distinctStatusUrls.find((item) => item.postId && item.postId !== postId);
+    if (quotedMatch) {
+      quotedPostUrl = quotedMatch.postUrl;
+    }
+
+    const hasMedia =
+      typeof article.querySelector === 'function' &&
+      Boolean(
+        article.querySelector(
+          '[data-testid="tweetPhoto"], [data-testid="videoPlayer"], video, [data-testid="card.wrapper"]'
+        )
+      );
+
+    let postText = extractXContainerText(article);
+    if (!postText && article !== document) {
+      const docUrlInfo = parseXStatusUrl(window.location.pathname);
+      if (docUrlInfo.postId && docUrlInfo.postId === postId && typeof document.querySelectorAll === 'function') {
+        const candidates = document.querySelectorAll('article[data-testid="tweet"]');
+        for (const cand of candidates) {
+          if (cand === article) continue;
+          if (cand.querySelector?.(`a[href*="/status/${postId}"]`)) {
+            postText = extractXContainerText(cand);
+            if (postText) break;
+          }
+        }
+      }
+    }
+
+    let postAuthorName = null;
+    const userNameEl = typeof article.querySelector === 'function' ? article.querySelector('[data-testid="User-Name"]') : null;
+    if (userNameEl) {
+      const raw = extractReadableText(userNameEl);
+      const handleMatch = /@([A-Za-z0-9_]{1,30})/.exec(raw);
+      if (handleMatch && !postAuthorHandle) {
+        postAuthorHandle = handleMatch[1];
+      }
+      const firstSpan = typeof userNameEl.querySelector === 'function' ? userNameEl.querySelector('span') : null;
+      if (firstSpan) {
+        postAuthorName = extractReadableText(firstSpan) || null;
+      }
+    }
+
+    return {
+      postId,
+      postUrl,
+      postText,
+      postAuthorHandle,
+      postAuthorName,
+      hasMedia,
+      quotedPostUrl,
+    };
+  }
+
+  function extractXFollowTarget(control) {
+    const signals = readSignals(control);
+    const aria = signals?.ariaLabel || '';
+    const handleMatch = /@([A-Za-z0-9_]{1,30})/.exec(aria);
+    let targetUsername = handleMatch ? handleMatch[1] : null;
+    let targetDisplayName = null;
+
+    const cell = control.closest?.('[data-testid="UserCell"]');
+    if (cell) {
+      const cellText = (cell.textContent || '').trim();
+      if (!targetUsername) {
+        const m = /@([A-Za-z0-9_]{1,30})/.exec(cellText);
+        if (m) targetUsername = m[1];
+      }
+      const nameLink = cell.querySelector('a[href^="/"] span');
+      if (nameLink) targetDisplayName = extractReadableText(nameLink) || null;
+    }
+
+    if (!targetUsername && /^\/([A-Za-z0-9_]{1,30})(?:\/|$)/.test(window.location.pathname)) {
+      const p = /^\/([A-Za-z0-9_]{1,30})/.exec(window.location.pathname);
+      if (
+        p &&
+        !['home', 'explore', 'notifications', 'messages', 'i', 'settings', 'search'].includes(
+          p[1].toLowerCase()
+        )
+      ) {
+        targetUsername = p[1];
+      }
+    }
+
+    const headerTitle = document.querySelector('[data-testid="UserName"]');
+    if (!targetDisplayName && headerTitle) {
+      const firstSpan = headerTitle.querySelector('span');
+      if (firstSpan) targetDisplayName = extractReadableText(firstSpan) || null;
+    }
+
+    return {
+      targetUsername,
+      targetDisplayName,
+      targetUrl: targetUsername ? `https://x.com/${targetUsername}` : null,
+    };
+  }
+
+  // ---- Bluesky helpers ----
+  function classifyBskyControlState(signals) {
+    const testId = (signals.dataTestId || '').toLowerCase();
+    const ariaLabel = (signals.ariaLabel || '').toLowerCase();
+    const ariaPressed = signals.ariaPressed;
+    const text = (signals.textContent || '').toLowerCase().trim();
+
+    if (testId === 'likebtn' || (/\b(like|unlike)\b/.test(ariaLabel) && ariaPressed !== '')) {
+      const active = ariaPressed === 'true' || /\bunlike\b|\bremove like\b|\bliked\b/.test(ariaLabel);
+      return { category: 'like', active, signal: active ? 'bsky:unlike' : 'bsky:like' };
+    }
+    if (testId === 'bookmarkbtn' || /\bbookmark\b/.test(ariaLabel)) {
+      const active = ariaPressed === 'true' || /\bremove bookmark\b|\bbookmarked\b|\bsaved\b/.test(ariaLabel);
+      return { category: 'bookmark', active, signal: active ? 'bsky:unbookmark' : 'bsky:bookmark' };
+    }
+    if (testId === 'followbtn' || /^(follow|following|unfollow)\b/.test(text)) {
+      const active =
+        ariaPressed === 'true' ||
+        text.startsWith('following') ||
+        /\b(unfollow|following)\b/.test(ariaLabel);
+      return { category: 'follow', active, signal: active ? 'bsky:following' : 'bsky:follow' };
+    }
+    return null;
+  }
+
+  function parseBskyPostUrl(href) {
+    if (!href || typeof href !== 'string') return { postId: null, postUrl: null, handle: null };
+    const match = /(?:https?:\/\/bsky\.app)?\/profile\/([^/]+)\/post\/([A-Za-z0-9]+)/i.exec(href);
+    if (!match) return { postId: null, postUrl: null, handle: null };
+    return {
+      handle: match[1],
+      postId: match[2],
+      postUrl: `https://bsky.app/profile/${match[1]}/post/${match[2]}`,
+    };
+  }
+
+  function extractBskyPostMetadata(control) {
+    const container =
+      control.closest?.('[data-testid^="feedItem"], [data-testid="postThreadItem"], article') || document;
+    let postInfo = { postId: null, postUrl: null, handle: null };
+    if (typeof container.querySelectorAll === 'function') {
+      const links = container.querySelectorAll('a[href*="/post/"]');
+      for (const a of links) {
+        const parsed = parseBskyPostUrl(a.getAttribute('href') || '');
+        if (parsed.postId) {
+          postInfo = parsed;
+          break;
+        }
+      }
+    }
+    if (!postInfo.postId) {
+      postInfo = parseBskyPostUrl(window.location.pathname);
+    }
+    const postText =
+      queryFirstNonEmptyText(container, [
+        '[data-testid="postText"]',
+        '[data-testid="postCard"]',
+      ]) || null;
+    const hasMedia =
+      typeof container.querySelector === 'function' &&
+      Boolean(container.querySelector('img[src*="cdn.bsky.app"], video'));
+    return {
+      postId: postInfo.postId,
+      postUrl: postInfo.postUrl,
+      postText,
+      postAuthorHandle: postInfo.handle,
+      postAuthorName: null,
+      hasMedia,
+      quotedPostUrl: null,
+    };
+  }
+
+  function extractBskyFollowTarget(control) {
+    const cell =
+      control.closest?.('[data-testid^="profileView"], [data-testid="followBtn"], main') || document;
+    const profileLink =
+      typeof cell.querySelector === 'function' ? cell.querySelector('a[href*="/profile/"]') : null;
+    const href = profileLink?.getAttribute('href') || window.location.pathname;
+    const match = /\/profile\/([^/?#]+)/i.exec(href || '');
+    const targetUsername = match ? match[1] : null;
+    return {
+      targetUsername,
+      targetDisplayName: null,
+      targetUrl: targetUsername ? `https://bsky.app/profile/${targetUsername}` : null,
+    };
+  }
+
+  // ---- YouTube helpers ----
+  function classifyYouTubeControlState(signals) {
+    const testId = (signals.dataTestId || '').toLowerCase();
+    const ariaLabel = (signals.ariaLabel || '').toLowerCase();
+    const ariaPressed = signals.ariaPressed;
+    const text = (signals.textContent || '').toLowerCase().trim();
+
+    if (
+      testId.includes('dislike') ||
+      /\b(dislike|undislike|remove dislike|disliked)\b/.test(ariaLabel)
+    ) {
+      const active =
+        ariaPressed === 'true' ||
+        /\b(remove dislike|undislike|disliked)\b/.test(ariaLabel);
+      return { category: 'dislike', active, signal: active ? 'yt:disliked' : 'yt:dislike' };
+    }
+
+    if (
+      /\blike this (video|comment|reply|short)\b/.test(ariaLabel) ||
+      /\bremove like\b/.test(ariaLabel) ||
+      /\bunlike\b/.test(ariaLabel) ||
+      (/\blike\b/.test(ariaLabel) && !/\bdislike\b/.test(ariaLabel) && ariaPressed !== '')
+    ) {
+      const active = ariaPressed === 'true' || /\b(remove like|unlike|liked)\b/.test(ariaLabel);
+      return { category: 'like', active, signal: active ? 'yt:liked' : 'yt:like' };
+    }
+
+    if (/\bsave to playlist\b|\bsave video\b|\bremove from\b/.test(ariaLabel)) {
+      const active = ariaPressed === 'true' || /\bremove\b|\bsaved\b/.test(ariaLabel);
+      return { category: 'bookmark', active, signal: active ? 'yt:saved' : 'yt:save' };
+    }
+
+    if (
+      /\bsubscribe\b/.test(ariaLabel) ||
+      /\bunsubscribe\b/.test(ariaLabel) ||
+      text === 'subscribe' ||
+      text === 'subscribed' ||
+      text === 'unsubscribe'
+    ) {
+      const active =
+        ariaPressed === 'true' ||
+        text === 'subscribed' ||
+        text === 'unsubscribe' ||
+        /\bunsubscribe\b|\bcurrent state is subscribed\b/.test(ariaLabel);
+      return { category: 'follow', active, signal: active ? 'yt:subscribed' : 'yt:subscribe' };
+    }
+    return null;
+  }
+
+  function parseYouTubeUrlInfo(href) {
+    let postId = null;
+    let postUrl = null;
+    try {
+      const url = new URL(href || window.location.href, 'https://www.youtube.com');
+      const v = url.searchParams.get('v');
+      if (v) {
+        postId = v;
+        postUrl = `https://www.youtube.com/watch?v=${v}`;
+      } else {
+        const shorts = /^\/shorts\/([A-Za-z0-9_-]+)/.exec(url.pathname);
+        if (shorts) {
+          postId = shorts[1];
+          postUrl = `https://www.youtube.com/shorts/${shorts[1]}`;
+        }
+      }
+    } catch {
+      // ignore URL errors
+    }
+    return { postId, postUrl };
+  }
+
+  function extractYouTubeVideoSummary(control) {
+    const activeReel =
+      control?.closest?.('ytd-reel-video-renderer, reel-player-overlay-renderer') ||
+      (typeof document.querySelector === 'function'
+        ? document.querySelector('ytd-reel-video-renderer[is-active]')
+        : null);
+    const activeWatch =
+      control?.closest?.('ytd-watch-metadata, ytd-watch-flexy') ||
+      (typeof document.querySelector === 'function'
+        ? document.querySelector('ytd-watch-flexy:not([hidden]) ytd-watch-metadata, ytd-watch-metadata, #above-the-fold')
+        : null);
+
+    let urlInfo = parseYouTubeUrlInfo(window.location.href);
+    if (!urlInfo.postId && activeReel && typeof activeReel.querySelector === 'function') {
+      const canonical = activeReel.querySelector('a[href*="/shorts/"], a[href*="watch?v="]');
+      if (canonical) {
+        urlInfo = parseYouTubeUrlInfo(canonical.getAttribute('href'));
+      }
+    }
+
+    const titleFromReel = activeReel
+      ? queryFirstNonEmptyText(activeReel, [
+          'yt-shorts-video-title-view-model',
+          '.ytShortsVideoTitleViewModelHost',
+          'h2.title yt-formatted-string',
+          'h2.title',
+          'yt-formatted-string.ytd-reel-player-header-renderer',
+        ])
+      : '';
+
+    const titleFromWatch = queryFirstNonEmptyText(activeWatch || document, [
+      '#title h1 yt-formatted-string',
+      'ytd-watch-metadata h1 yt-formatted-string',
+      'h1.ytd-watch-metadata yt-formatted-string',
+      'h1 yt-formatted-string',
+      'h1.title',
+    ]);
+
+    let docTitleFallback = '';
+    if (typeof document.title === 'string') {
+      const stripped = document.title
+        .replace(/^\(\d+\)\s*/, '')
+        .replace(/\s*-\s*YouTube$/i, '')
+        .trim();
+      if (stripped && stripped.toLowerCase() !== 'youtube') {
+        docTitleFallback = stripped;
+      }
+    }
+
+    const videoTitle = titleFromReel || titleFromWatch || docTitleFallback || null;
+
+    const scopeForChannel = activeReel || activeWatch || document;
+    const channelEl =
+      typeof scopeForChannel.querySelector === 'function'
+        ? scopeForChannel.querySelector(
+            'yt-reel-channel-bar-view-model a[href], ytd-reel-player-header-renderer a[href*="/@"], #owner #channel-name a, ytd-watch-metadata #channel-name a, ytd-channel-name a'
+          ) ||
+          (typeof document.querySelector === 'function'
+            ? document.querySelector('#owner #channel-name a, ytd-channel-name a')
+            : null)
+        : null;
+    const channelHref = channelEl?.getAttribute('href') || '';
+    const handleMatch = /\/@([A-Za-z0-9_.-]+)/.exec(channelHref);
+    const postAuthorName = extractReadableText(channelEl) || null;
+    const postAuthorHandle = handleMatch
+      ? handleMatch[1]
+      : postAuthorName
+        ? postAuthorName.replace(/\s+/g, '')
+        : null;
+
+    return {
+      postId: urlInfo.postId,
+      postUrl: urlInfo.postUrl,
+      videoTitle,
+      postAuthorHandle,
+      postAuthorName,
+    };
+  }
+
+  function extractYouTubeMetadata(control) {
+    const video = extractYouTubeVideoSummary(control);
+    const commentEl = control?.closest?.(
+      'ytd-comment-view-model, ytd-comment-renderer, ytd-comment-thread-renderer'
+    );
+
+    if (commentEl && typeof commentEl.querySelector === 'function') {
+      const commentText = queryFirstNonEmptyText(commentEl, ['#content-text', 'yt-attributed-string#content-text']);
+      const authorEl = commentEl.querySelector('#author-text, #header-author a[href*="/@"], a[href*="/@"]');
+      const authorHref = authorEl?.getAttribute('href') || '';
+      const authorMatch = /\/@([A-Za-z0-9_.-]+)/.exec(authorHref);
+      const authorDisplay = extractReadableText(authorEl) || null;
+      const authorHandle = authorMatch
+        ? authorMatch[1]
+        : authorDisplay
+          ? authorDisplay.replace(/^@/, '')
+          : null;
+
+      const commentLink = commentEl.querySelector('a[href*="lc="]');
+      let commentUrl = video.postUrl;
+      let commentPostId = video.postId;
+      if (commentLink) {
+        try {
+          const parsed = new URL(commentLink.getAttribute('href') || '', 'https://www.youtube.com');
+          const lc = parsed.searchParams.get('lc');
+          const v = parsed.searchParams.get('v') || video.postId;
+          if (lc && v) {
+            commentPostId = `${v}#${lc}`;
+            commentUrl = `https://www.youtube.com/watch?v=${v}&lc=${lc}`;
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      return {
+        postId: commentPostId,
+        postUrl: commentUrl,
+        postText: commentText || video.videoTitle,
+        postAuthorHandle: authorHandle || video.postAuthorHandle,
+        postAuthorName: authorDisplay || video.postAuthorName,
+        hasMedia: false,
+        quotedPostUrl: null,
+        targetKind: 'comment',
+        videoTitle: video.videoTitle,
+      };
+    }
+
+    return {
+      postId: video.postId,
+      postUrl: video.postUrl,
+      postText: video.videoTitle,
+      postAuthorHandle: video.postAuthorHandle,
+      postAuthorName: video.postAuthorName,
+      hasMedia: true,
+      quotedPostUrl: null,
+      targetKind: 'video',
+      videoTitle: video.videoTitle,
+    };
+  }
+
+  function extractYouTubeFollowTarget(control) {
+    const localContainer =
+      control?.closest?.(
+        'ytd-channel-renderer, ytd-reel-video-renderer, ytd-watch-metadata, #owner, #channel-header, #page-header, main'
+      ) || document;
+    const channelEl =
+      (typeof localContainer.querySelector === 'function'
+        ? localContainer.querySelector(
+            'yt-reel-channel-bar-view-model a[href], #owner #channel-name a, ytd-channel-name a, a#main-link[href*="/@"], a[href*="/@"]'
+          )
+        : null) ||
+      (typeof document.querySelector === 'function'
+        ? document.querySelector('#owner #channel-name a, ytd-channel-name a')
+        : null);
+
+    const rawHref = channelEl?.getAttribute('href') || '';
+    const path = window.location?.pathname || '';
+    const channelHref = rawHref || path;
+    const handleMatch =
+      /\/@([A-Za-z0-9_.-]+)/.exec(channelHref) ||
+      /\/(?:channel|c|user)\/([^/?#]+)/.exec(channelHref);
+    let targetUsername = handleMatch ? handleMatch[1] : null;
+
+    let targetDisplayName = extractReadableText(channelEl) || null;
+    if (!targetDisplayName && typeof document.querySelector === 'function') {
+      targetDisplayName =
+        queryFirstNonEmptyText(document, [
+          'ytd-watch-metadata #channel-name yt-formatted-string',
+          '#channel-header #channel-name yt-formatted-string',
+          '#page-header h1 span',
+        ]) || null;
+    }
+
+    if (!targetUsername) {
+      const signals = readSignals(control);
+      const aria = signals?.ariaLabel || '';
+      const subMatch = /(?:subscribe to|unsubscribe from)\s+(.+?)\.?$/i.exec(aria);
+      if (subMatch && subMatch[1]) {
+        const cleaned = subMatch[1].replace(/\s*\(current state[^)]*\)/i, '').trim();
+        targetDisplayName = targetDisplayName || cleaned;
+        targetUsername = cleaned.replace(/^@/, '').replace(/\s+/g, '');
+      }
+    }
+
+    if (!targetUsername && targetDisplayName) {
+      targetUsername = targetDisplayName.replace(/^@/, '').replace(/\s+/g, '');
+    }
+
+    let targetUrl = null;
+    if (rawHref) {
+      try {
+        targetUrl = new URL(rawHref, 'https://www.youtube.com').toString();
+      } catch {
+        targetUrl = null;
+      }
+    } else if (/^\/(?:@|channel\/|c\/|user\/)/.test(path)) {
+      targetUrl = `https://www.youtube.com${path}`;
+    } else if (targetUsername) {
+      targetUrl = `https://www.youtube.com/@${targetUsername}`;
+    }
+
+    return {
+      targetUsername,
+      targetDisplayName,
+      targetUrl,
+    };
+  }
+
+  const PLATFORM_OBSERVERS = [
+    {
+      id: 'x',
+      label: 'X',
+      hosts: ['x.com', 'twitter.com'],
+      exactSelector:
+        '[data-testid="like"], [data-testid="unlike"], [data-testid="bookmark"], [data-testid="removeBookmark"], [data-testid$="-follow"], [data-testid$="-unfollow"], [data-testid="follow"], [data-testid="unfollow"]',
+      categorySelectors: {
+        like: '[data-testid="unlike"], [data-testid="like"]',
+        bookmark: '[data-testid="removeBookmark"], [data-testid="bookmark"]',
+        follow: '[data-testid$="-unfollow"], [data-testid$="-follow"], [data-testid="unfollow"], [data-testid="follow"]',
+      },
+      scopeSelector: 'article[data-testid="tweet"], [data-testid="UserCell"], main',
+      classifyControlState: classifyXControlState,
+      readLoggedInAccount: readXLoggedInAccount,
+      extractPostMetadata: extractXPostMetadata,
+      extractFollowTarget: extractXFollowTarget,
+      scanLikedSelector: 'article[data-testid="tweet"] [data-testid="unlike"]',
+    },
+    {
+      id: 'bsky',
+      label: 'Bluesky',
+      hosts: ['bsky.app'],
+      exactSelector: '[data-testid="likeBtn"], [data-testid="bookmarkBtn"], [data-testid="followBtn"]',
+      categorySelectors: {
+        like: '[data-testid="likeBtn"]',
+        bookmark: '[data-testid="bookmarkBtn"]',
+        follow: '[data-testid="followBtn"]',
+      },
+      scopeSelector: '[data-testid^="feedItem"], [data-testid="postThreadItem"], main',
+      classifyControlState: classifyBskyControlState,
+      readLoggedInAccount: () => ({ accountUsername: null, accountDisplayName: null }),
+      extractPostMetadata: extractBskyPostMetadata,
+      extractFollowTarget: extractBskyFollowTarget,
+      scanLikedSelector: '[data-testid="likeBtn"][aria-pressed="true"]',
+    },
+    {
+      id: 'youtube',
+      label: 'YouTube',
+      hosts: ['youtube.com', 'www.youtube.com'],
+      exactSelector:
+        'like-button-view-model button, dislike-button-view-model button, #like-button button, #dislike-button button, #subscribe-button button, yt-subscribe-button-view-model button, ytd-subscribe-button-renderer button',
+      categorySelectors: {
+        like: 'like-button-view-model button, #like-button button, button[aria-label*="like" i]:not([aria-label*="dislike" i])',
+        dislike: 'dislike-button-view-model button, #dislike-button button, button[aria-label*="dislike" i]',
+        bookmark: 'button[aria-label*="Save" i]',
+        follow: '#subscribe-button button, yt-subscribe-button-view-model button, ytd-subscribe-button-renderer button',
+      },
+      scopeSelector:
+        'ytd-comment-view-model, ytd-comment-renderer, ytd-watch-metadata, #above-the-fold, ytd-reel-player-overlay-renderer, ytd-reel-video-renderer, ytd-channel-renderer, #page-header, main',
+      classifyControlState: classifyYouTubeControlState,
+      readLoggedInAccount: () => ({ accountUsername: null, accountDisplayName: null }),
+      extractPostMetadata: extractYouTubeMetadata,
+      extractFollowTarget: extractYouTubeFollowTarget,
+      scanLikedSelector: null,
+    },
+  ];
+
+  function resolvePlatformObserver() {
+    const host = (window.location?.hostname || '').toLowerCase();
+    return (
+      PLATFORM_OBSERVERS.find((adapter) =>
+        adapter.hosts.some((h) => host === h || host.endsWith(`.${h}`))
+      ) || PLATFORM_OBSERVERS[0]
+    );
+  }
 
   const pendingTransitions = new WeakMap();
+  const pendingCommentBoxes = new WeakSet();
+  const recentCommentSignatures = new Map();
   const scannedLikedPostIds = new Set();
   const diagnostics = {
     tweetContainersSeen: 0,
@@ -158,149 +868,17 @@
     };
   }
 
-  function findActionControl(target) {
+  function findActionControl(target, adapter) {
     if (!target || !(target instanceof Element)) return null;
-    const exact = typeof target.closest === 'function' ? target.closest(EXACT_TESTID_SELECTOR) : null;
+    const exact = typeof target.closest === 'function' ? target.closest(adapter.exactSelector) : null;
     if (exact) return exact;
     return target.closest('button, [role="button"]');
   }
 
-  function readLoggedInAccount() {
-    const switcher = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
-    if (!switcher) return { accountUsername: null, accountDisplayName: null };
-    const text = (switcher.textContent || '').trim();
-    const handleMatch = /@([A-Za-z0-9_]{1,30})/.exec(text);
-    const accountUsername = handleMatch ? handleMatch[1] : null;
-    const accountDisplayName = accountUsername
-      ? text.replace(`@${accountUsername}`, '').trim() || null
-      : null;
-    return { accountUsername, accountDisplayName };
-  }
-
-  function extractPostMetadata(control) {
-    const article = control.closest('article[data-testid="tweet"], article');
-    if (!article) {
-      const urlInfo = parseStatusUrl(window.location.pathname);
-      return {
-        postId: urlInfo.postId,
-        postUrl: urlInfo.postUrl,
-        postText: null,
-        postAuthorHandle: urlInfo.handle,
-        postAuthorName: null,
-      };
-    }
-
-    diagnostics.tweetContainersSeen++;
-
-    let postId = null;
-    let postUrl = null;
-    let postAuthorHandle = null;
-
-    const links = article.querySelectorAll('a[href*="/status/"]');
-    let fallbackInfo = null;
-    for (const a of links) {
-      const href = a.getAttribute('href') || '';
-      const info = parseStatusUrl(href);
-      if (!info.postId) continue;
-      if (typeof a.querySelector === 'function' && a.querySelector('time')) {
-        postId = info.postId;
-        postUrl = info.postUrl;
-        postAuthorHandle = info.handle;
-        break;
-      }
-      if (!fallbackInfo) {
-        fallbackInfo = info;
-      }
-    }
-    if (!postId && fallbackInfo) {
-      postId = fallbackInfo.postId;
-      postUrl = fallbackInfo.postUrl;
-      postAuthorHandle = fallbackInfo.handle;
-    }
-
-    const textEl = article.querySelector('[data-testid="tweetText"]');
-    const postText = textEl ? (textEl.textContent || '').trim() || null : null;
-
-    let postAuthorName = null;
-    const userNameEl = article.querySelector('[data-testid="User-Name"]');
-    if (userNameEl) {
-      const raw = (userNameEl.textContent || '').trim();
-      const handleMatch = /@([A-Za-z0-9_]{1,30})/.exec(raw);
-      if (handleMatch && !postAuthorHandle) {
-        postAuthorHandle = handleMatch[1];
-      }
-      const firstSpan = userNameEl.querySelector('span');
-      if (firstSpan) {
-        postAuthorName = (firstSpan.textContent || '').trim() || null;
-      }
-    }
-
-    return { postId, postUrl, postText, postAuthorHandle, postAuthorName };
-  }
-
-  function extractFollowTarget(control) {
-    const signals = readSignals(control);
-    const aria = signals?.ariaLabel || '';
-    const handleMatch = /@([A-Za-z0-9_]{1,30})/.exec(aria);
-    let targetUsername = handleMatch ? handleMatch[1] : null;
-    let targetDisplayName = null;
-
-    const cell = control.closest('[data-testid="UserCell"]');
-    if (cell) {
-      const cellText = (cell.textContent || '').trim();
-      if (!targetUsername) {
-        const m = /@([A-Za-z0-9_]{1,30})/.exec(cellText);
-        if (m) targetUsername = m[1];
-      }
-      const nameLink = cell.querySelector('a[href^="/"] span');
-      if (nameLink) targetDisplayName = (nameLink.textContent || '').trim() || null;
-    }
-
-    if (!targetUsername && /^\/([A-Za-z0-9_]{1,30})(?:\/|$)/.test(window.location.pathname)) {
-      const p = /^\/([A-Za-z0-9_]{1,30})/.exec(window.location.pathname);
-      if (
-        p &&
-        !['home', 'explore', 'notifications', 'messages', 'i', 'settings', 'search'].includes(
-          p[1].toLowerCase()
-        )
-      ) {
-        targetUsername = p[1];
-      }
-    }
-
-    const headerTitle = document.querySelector('[data-testid="UserName"]');
-    if (!targetDisplayName && headerTitle) {
-      const firstSpan = headerTitle.querySelector('span');
-      if (firstSpan) targetDisplayName = (firstSpan.textContent || '').trim() || null;
-    }
-
-    return {
-      targetUsername,
-      targetDisplayName,
-      targetUrl: targetUsername ? `https://x.com/${targetUsername}` : null,
-    };
-  }
-
-  const PLATFORM_OBSERVERS = [
-    {
-      id: 'x',
-      label: 'X',
-      hosts: ['x.com', 'twitter.com'],
-      scopeSelector: 'article[data-testid="tweet"], [data-testid="UserCell"], main',
-      classifyControlState,
-      readLoggedInAccount,
-      extractPostMetadata,
-      extractFollowTarget,
-    },
-  ];
-
-  function resolvePlatformObserver() {
-    const host = (window.location?.hostname || '').toLowerCase();
-    return (
-      PLATFORM_OBSERVERS.find((adapter) =>
-        adapter.hosts.some((h) => host === h || host.endsWith(`.${h}`))
-      ) || PLATFORM_OBSERVERS[0]
-    );
+  function createEventId() {
+    return typeof crypto?.randomUUID === 'function'
+      ? `evt_${crypto.randomUUID()}`
+      : `evt_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   }
 
   function buildEventPayload(eventType, control, beforeState, afterState, customDedupeKey) {
@@ -309,23 +887,39 @@
     const { accountUsername, accountDisplayName } = adapter.readLoggedInAccount();
     const isFollow = eventType === 'follow' || eventType === 'unfollow';
     const postMeta = isFollow
-      ? { postId: null, postUrl: null, postText: null, postAuthorHandle: null, postAuthorName: null }
+      ? {
+          postId: null,
+          postUrl: null,
+          postText: null,
+          postAuthorHandle: null,
+          postAuthorName: null,
+          hasMedia: false,
+          quotedPostUrl: null,
+          targetKind: null,
+          videoTitle: null,
+        }
       : adapter.extractPostMetadata(control);
     const followMeta = isFollow
       ? adapter.extractFollowTarget(control)
       : { targetUsername: null, targetDisplayName: null, targetUrl: null };
 
-    const id =
-      typeof crypto?.randomUUID === 'function'
-        ? `evt_${crypto.randomUUID()}`
-        : `evt_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-
     const targetKey = isFollow
       ? (followMeta.targetUsername || 'unknown').toLowerCase()
       : postMeta.postId || 'unknown';
 
+    const rawMetaObj = {
+      platform: adapter.id,
+      hasMedia: Boolean(postMeta.hasMedia),
+      quotedPostUrl: postMeta.quotedPostUrl || null,
+      beforeSignal: beforeState.signal,
+      afterSignal: afterState.signal,
+      pageUrl: window.location.href,
+    };
+    if (postMeta.targetKind) rawMetaObj.targetKind = postMeta.targetKind;
+    if (postMeta.videoTitle) rawMetaObj.videoTitle = postMeta.videoTitle;
+
     return {
-      id,
+      id: createEventId(),
       platform: adapter.id,
       eventType,
       sourceOrigin: 'live_extension',
@@ -343,20 +937,15 @@
       capturedAt: nowIso,
       sourceBrowser: detectBrowserName(navigator.userAgent),
       dedupeKey: customDedupeKey || `live:${adapter.id}:${eventType}:${targetKey}:${nowIso}`,
-      rawMeta: JSON.stringify({
-        platform: adapter.id,
-        beforeSignal: beforeState.signal,
-        afterSignal: afterState.signal,
-        pageUrl: window.location.href,
-      }),
+      rawMeta: JSON.stringify(rawMetaObj),
     };
   }
 
-  function resolveLiveControl(control, groupContainer, scope, category) {
+  function resolveLiveControl(control, groupContainer, scope, category, adapter) {
     if (control.isConnected !== false) {
       return control;
     }
-    const selector = CATEGORY_SELECTORS[category];
+    const selector = adapter.categorySelectors?.[category];
     if (!selector) return control;
     const container =
       (groupContainer && groupContainer.isConnected !== false ? groupContainer : null) ||
@@ -370,11 +959,14 @@
   function watchControlTransition(control, beforeState, adapter) {
     if (pendingTransitions.has(control)) return;
 
-    const scope = control.closest(adapter.scopeSelector) || control;
+    const scope =
+      control.closest(adapter.scopeSelector) ||
+      (adapter.id === 'x' ? control.closest('[aria-modal="true"]') : null) ||
+      control;
     const groupContainer = typeof control.closest === 'function' ? control.closest('[role="group"]') : null;
 
     const verifyAndEmit = () => {
-      const currentControl = resolveLiveControl(control, groupContainer, scope, beforeState.category);
+      const currentControl = resolveLiveControl(control, groupContainer, scope, beforeState.category, adapter);
       const afterSignals = readSignals(currentControl);
       const afterState = afterSignals ? adapter.classifyControlState(afterSignals) : null;
       const eventType = resolveTransitionEventType(beforeState, afterState);
@@ -384,7 +976,7 @@
       diagnostics.lastSignalAt = new Date().toISOString();
       const payload = buildEventPayload(eventType, currentControl, beforeState, afterState);
       if (eventType === 'like' && payload.postId) {
-        scannedLikedPostIds.add(payload.postId);
+        scannedLikedPostIds.add(`${adapter.id}:${payload.postId}`);
       }
       sendMessageWithRetry({ type: 'XAL_RECORD_EVENT', event: payload });
       return true;
@@ -416,11 +1008,139 @@
     });
   }
 
+  function hashSimple(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+  }
+
+  function tryWatchYouTubeCommentSubmit(target, isKeySubmit = false) {
+    if (resolvePlatformObserver().id !== 'youtube') return false;
+    if (!target || typeof target.closest !== 'function') return false;
+
+    const submitControl = isKeySubmit
+      ? null
+      : target.closest('#submit-button button, #submit-button tp-yt-paper-button, ytd-button-renderer#submit-button button, button[aria-label="Comment"], button[aria-label="Reply"]');
+    const editorEl = isKeySubmit
+      ? target.closest('#contenteditable-root[contenteditable="true"], textarea')
+      : null;
+
+    if (!submitControl && !editorEl) return false;
+    if (submitControl) {
+      const disabled =
+        submitControl.getAttribute('disabled') !== null ||
+        submitControl.getAttribute('aria-disabled') === 'true';
+      if (disabled) return false;
+    }
+
+    const commentBox =
+      (submitControl || editorEl).closest('ytd-commentbox, yt-commentbox, ytd-comment-dialog-renderer') ||
+      (submitControl || editorEl).parentElement;
+    if (!commentBox || pendingCommentBoxes.has(commentBox)) return false;
+
+    const inputNode =
+      editorEl ||
+      (typeof commentBox.querySelector === 'function'
+        ? commentBox.querySelector('#contenteditable-root, textarea')
+        : null);
+    const commentText = extractReadableText(inputNode);
+    if (!commentText) return false;
+
+    const videoMeta = extractYouTubeVideoSummary(commentBox);
+    const isReply = Boolean(commentBox.closest?.('ytd-comment-replies-renderer, #replies'));
+    const sigKey = `${videoMeta.postId || 'page'}:${hashSimple(commentText)}`;
+    const prevTs = recentCommentSignatures.get(sigKey);
+    if (prevTs && Date.now() - prevTs < 5000) return true;
+
+    pendingCommentBoxes.add(commentBox);
+    const scope =
+      commentBox.closest?.('ytd-comments, ytd-engagement-panel-section-list-renderer, #comments') ||
+      commentBox;
+
+    const confirmSubmission = () => {
+      const stillConnected = inputNode && inputNode.isConnected !== false;
+      const remaining = stillConnected ? extractReadableText(inputNode) : '';
+      if (stillConnected && remaining.length > 0 && commentBox.isConnected !== false) {
+        return false;
+      }
+
+      const now = Date.now();
+      const nowIso = new Date(now).toISOString();
+      recentCommentSignatures.set(sigKey, now);
+      diagnostics.confirmedTransitions++;
+      diagnostics.lastSignalAt = nowIso;
+
+      const payload = {
+        id: createEventId(),
+        platform: 'youtube',
+        eventType: 'comment',
+        sourceOrigin: 'live_extension',
+        accountUsername: null,
+        accountDisplayName: null,
+        postId: videoMeta.postId,
+        postUrl: videoMeta.postUrl,
+        postText: commentText,
+        postAuthorHandle: videoMeta.postAuthorHandle,
+        postAuthorName: videoMeta.postAuthorName,
+        targetUsername: null,
+        targetDisplayName: null,
+        targetUrl: null,
+        activityAt: nowIso,
+        capturedAt: nowIso,
+        sourceBrowser: detectBrowserName(navigator.userAgent),
+        dedupeKey: `live:youtube:comment:${videoMeta.postId || 'unknown'}:${hashSimple(commentText)}:${Math.floor(now / 2000)}`,
+        rawMeta: JSON.stringify({
+          platform: 'youtube',
+          targetKind: 'comment',
+          isReply,
+          videoTitle: videoMeta.videoTitle,
+          beforeSignal: 'yt:comment_submit',
+          afterSignal: 'yt:commented',
+          pageUrl: window.location.href,
+        }),
+      };
+
+      sendMessageWithRetry({ type: 'XAL_RECORD_EVENT', event: payload });
+      return true;
+    };
+
+    const observer = new MutationObserver(() => {
+      if (confirmSubmission()) {
+        cleanup();
+      }
+    });
+
+    const timeoutId = window.setTimeout(() => {
+      confirmSubmission();
+      cleanup();
+    }, 3000);
+
+    const cleanup = () => {
+      observer.disconnect();
+      window.clearTimeout(timeoutId);
+      pendingCommentBoxes.delete(commentBox);
+    };
+
+    observer.observe(scope, {
+      attributes: true,
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    return true;
+  }
+
   function handlePreAction(event) {
-    const control = findActionControl(event.target);
+    const adapter = resolvePlatformObserver();
+    if (adapter.id === 'youtube' && tryWatchYouTubeCommentSubmit(event.target, false)) {
+      return;
+    }
+    const control = findActionControl(event.target, adapter);
     if (!control) return;
     if (pendingTransitions.has(control)) return;
-    const adapter = resolvePlatformObserver();
     const signals = readSignals(control);
     const state = signals ? adapter.classifyControlState(signals) : null;
     if (!state) {
@@ -436,12 +1156,14 @@
   function scanVisibleLikedPosts() {
     if (typeof document.querySelectorAll !== 'function') return { found: 0 };
     const adapter = resolvePlatformObserver();
-    const unlikeBtns = document.querySelectorAll('article[data-testid="tweet"] [data-testid="unlike"]');
+    if (!adapter.scanLikedSelector) return { found: 0 };
+    const unlikeBtns = document.querySelectorAll(adapter.scanLikedSelector);
     const events = [];
     for (const btn of unlikeBtns) {
       const postMeta = adapter.extractPostMetadata(btn);
-      if (!postMeta.postId || scannedLikedPostIds.has(postMeta.postId)) continue;
-      scannedLikedPostIds.add(postMeta.postId);
+      const cacheKey = `${adapter.id}:${postMeta.postId}`;
+      if (!postMeta.postId || scannedLikedPostIds.has(cacheKey)) continue;
+      scannedLikedPostIds.add(cacheKey);
       diagnostics.confirmedTransitions++;
       diagnostics.lastSignalAt = new Date().toISOString();
       events.push(
@@ -449,7 +1171,7 @@
           'like',
           btn,
           { signal: 'scan:unlike' },
-          { signal: 'testid:unlike' },
+          { signal: `${adapter.id}:liked` },
           `sync:${adapter.id}:like:post:${postMeta.postId}`
         )
       );
@@ -461,10 +1183,12 @@
   }
 
   function isOwnLikesPage() {
+    const adapter = resolvePlatformObserver();
+    if (adapter.id !== 'x') return false;
     const path = (window.location?.pathname || '').toLowerCase();
     const match = /^\/([a-z0-9_]{1,30})\/likes(?:$|\/)/i.exec(path);
     if (!match) return false;
-    const { accountUsername } = readLoggedInAccount();
+    const { accountUsername } = readXLoggedInAccount();
     if (!accountUsername) return true;
     return accountUsername.toLowerCase() === match[1];
   }
@@ -504,7 +1228,11 @@
         target &&
         typeof target.closest === 'function' &&
         Boolean(target.closest('input, textarea, [contenteditable="true"]'));
-      if (!isEditable && (e.key === 'l' || e.key === 'L')) {
+      if (isEditable && (e.ctrlKey || e.metaKey) && e.key === 'Enter' && resolvePlatformObserver().id === 'youtube') {
+        tryWatchYouTubeCommentSubmit(target, true);
+        return;
+      }
+      if (!isEditable && (e.key === 'l' || e.key === 'L') && resolvePlatformObserver().id === 'x') {
         const focusedArticle = document.activeElement?.closest?.('article[data-testid="tweet"], article');
         const likeBtn = focusedArticle?.querySelector?.('[data-testid="like"], [data-testid="unlike"]');
         if (likeBtn) {

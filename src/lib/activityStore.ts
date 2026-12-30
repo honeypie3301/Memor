@@ -45,6 +45,10 @@ export function filterAndPaginateActivities(
       }
     }
     if (searchLower) {
+      const tokens = searchLower
+        .split(/\s+/)
+        .map((t) => t.replace(/^@/, '').trim())
+        .filter(Boolean);
       const haystack = [
         ev.postText,
         ev.postAuthorHandle,
@@ -62,7 +66,7 @@ export function filterAndPaginateActivities(
         .filter(Boolean)
         .join(' ')
         .toLowerCase();
-      if (!haystack.includes(searchLower)) {
+      if (!tokens.every((token) => haystack.includes(token))) {
         return false;
       }
     }
@@ -103,10 +107,13 @@ export function computeActivityStats(
 ): ActivityStats {
   let totalLikes = 0;
   let totalUnlikes = 0;
+  let totalDislikes = 0;
+  let totalUndislikes = 0;
   let totalBookmarks = 0;
   let totalUnbookmarks = 0;
   let totalFollows = 0;
   let totalUnfollows = 0;
+  let totalComments = 0;
   let archiveRecords = 0;
   let liveRecords = 0;
 
@@ -121,6 +128,12 @@ export function computeActivityStats(
       case 'unlike':
         totalUnlikes++;
         break;
+      case 'dislike':
+        totalDislikes++;
+        break;
+      case 'undislike':
+        totalUndislikes++;
+        break;
       case 'bookmark':
         totalBookmarks++;
         break;
@@ -133,16 +146,22 @@ export function computeActivityStats(
       case 'unfollow':
         totalUnfollows++;
         break;
+      case 'comment':
+        totalComments++;
+        break;
     }
   }
 
   return {
     totalLikes,
     totalUnlikes,
+    totalDislikes,
+    totalUndislikes,
     totalBookmarks,
     totalUnbookmarks,
     totalFollows,
     totalUnfollows,
+    totalComments,
     totalRecords: allEvents.length,
     archiveRecords,
     liveRecords,
@@ -152,26 +171,98 @@ export function computeActivityStats(
   };
 }
 
+export function getActivityDisplayText(ev: ActivityEvent): string {
+  const direct = ev.postText?.trim();
+  if (direct) return direct;
+
+  if (ev.rawMeta) {
+    try {
+      const parsed = JSON.parse(ev.rawMeta) as Record<string, unknown>;
+      const metaTitle =
+        typeof parsed.videoTitle === 'string'
+          ? parsed.videoTitle.trim()
+          : typeof parsed.title === 'string'
+            ? parsed.title.trim()
+            : '';
+      if (metaTitle) return metaTitle;
+    } catch {
+      // ignore invalid meta json
+    }
+  }
+
+  if (ev.targetDisplayName) {
+    return `${ev.targetDisplayName} (@${ev.targetUsername ?? 'unknown'})`;
+  }
+  if (ev.targetUsername) {
+    return `@${ev.targetUsername}`;
+  }
+  if (ev.targetUrl) return ev.targetUrl;
+  if (ev.postUrl) return ev.postUrl;
+  return 'No post text captured.';
+}
+
+export function parseRawMeta(rawMeta: string | null | undefined): {
+  hasMedia: boolean;
+  quotedPostUrl: string | null;
+} {
+  if (!rawMeta) return { hasMedia: false, quotedPostUrl: null };
+  try {
+    const parsed = JSON.parse(rawMeta) as Record<string, unknown>;
+    return {
+      hasMedia: Boolean(parsed.hasMedia),
+      quotedPostUrl:
+        typeof parsed.quotedPostUrl === 'string' && parsed.quotedPostUrl.startsWith('http')
+          ? parsed.quotedPostUrl
+          : null,
+    };
+  } catch {
+    return { hasMedia: false, quotedPostUrl: null };
+  }
+}
+
 export function deduplicateActivities(
   existing: ActivityEvent[],
   incoming: ActivityEvent[]
-): { inserted: ActivityEvent[]; duplicateCount: number } {
-  const seenKeys = new Set(existing.map((e) => e.dedupeKey));
-  const seenIds = new Set(existing.map((e) => e.id));
+): { inserted: ActivityEvent[]; enriched: ActivityEvent[]; duplicateCount: number } {
+  const byKey = new Map<string, ActivityEvent>();
+  const seenIds = new Set<string>();
+  for (const ev of existing) {
+    byKey.set(ev.dedupeKey, ev);
+    seenIds.add(ev.id);
+  }
   const inserted: ActivityEvent[] = [];
+  const enriched: ActivityEvent[] = [];
   let duplicateCount = 0;
 
   for (const ev of incoming) {
-    if (seenKeys.has(ev.dedupeKey) || seenIds.has(ev.id)) {
+    const prev = byKey.get(ev.dedupeKey);
+    if (prev || seenIds.has(ev.id)) {
       duplicateCount++;
+      if (
+        prev &&
+        ((!prev.postText && ev.postText) ||
+          (!prev.postAuthorHandle && ev.postAuthorHandle) ||
+          (!prev.accountUsername && ev.accountUsername) ||
+          (!prev.rawMeta && ev.rawMeta))
+      ) {
+        const merged: ActivityEvent = {
+          ...prev,
+          postText: prev.postText ?? ev.postText,
+          postAuthorHandle: prev.postAuthorHandle ?? ev.postAuthorHandle,
+          accountUsername: prev.accountUsername ?? ev.accountUsername,
+          rawMeta: prev.rawMeta ?? ev.rawMeta,
+        };
+        byKey.set(prev.dedupeKey, merged);
+        enriched.push(merged);
+      }
       continue;
     }
-    seenKeys.add(ev.dedupeKey);
+    byKey.set(ev.dedupeKey, ev);
     seenIds.add(ev.id);
     inserted.push(ev);
   }
 
-  return { inserted, duplicateCount };
+  return { inserted, enriched, duplicateCount };
 }
 
 function csvEscape(value: string | null | undefined): string {

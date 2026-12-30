@@ -227,13 +227,24 @@ if not exist "%BUILT_EXE%" goto :fail_missing_exe
 if not exist "%DOWNLOADS_DIR%" mkdir "%DOWNLOADS_DIR%"
 set "DEST_EXE=%DOWNLOADS_DIR%\\Memor.exe"
 if exist "%DOWNLOADS_DIR%\\Memor-new.exe" del /F /Q "%DOWNLOADS_DIR%\\Memor-new.exe" >nul 2>nul
+
+tasklist /FI "IMAGENAME eq Memor.exe" 2>nul | find /I "Memor.exe" >nul
+if not errorlevel 1 (
+    echo [INFO] Closing running Memor.exe before replacing...
+    taskkill /F /T /IM Memor.exe >nul 2>nul
+    for /L %%I in (1,1,5) do (
+        tasklist /FI "IMAGENAME eq Memor.exe" 2>nul | find /I "Memor.exe" >nul
+        if not errorlevel 1 ping -n 2 127.0.0.1 >nul
+    )
+)
+
 if not exist "%DEST_EXE%" goto :do_copy_exe
 del /F /Q "%DEST_EXE%" >nul 2>nul
-if not exist "%DEST_EXE%" goto :do_copy_exe
-echo [INFO] Closing running Memor.exe to replace binary cleanly...
-taskkill /F /IM Memor.exe >nul 2>nul
-timeout /t 1 /nobreak >nul
-del /F /Q "%DEST_EXE%" >nul 2>nul
+if exist "%DEST_EXE%" (
+    taskkill /F /T /IM Memor.exe >nul 2>nul
+    ping -n 2 127.0.0.1 >nul
+    del /F /Q "%DEST_EXE%" >nul 2>nul
+)
 if exist "%DEST_EXE%" goto :fail_copy
 
 :do_copy_exe

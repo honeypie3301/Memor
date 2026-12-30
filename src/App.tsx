@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Download,
   LayoutDashboard,
+  PanelLeftClose,
+  PanelLeftOpen,
   Puzzle,
   Settings,
   Upload,
@@ -25,9 +27,11 @@ import type {
   ActivityFilter,
   ActivityPage,
   ActivityStats,
+  ActivityViewOptions,
   BridgeConfig,
   BrowserInfo,
   DatabaseInfo,
+  DesktopPrefs,
   ExtensionDiagnostics,
   ImportProgress,
   ImportRun,
@@ -49,13 +53,28 @@ const DEFAULT_FILTER: ActivityFilter = {
   pageSize: 25,
 };
 
+const DEFAULT_VIEW_OPTIONS: ActivityViewOptions = {
+  layoutMode: 'list',
+  density: 'compact',
+  showMeta: true,
+  truncateText: false,
+};
+
+const DEFAULT_DESKTOP_PREFS: DesktopPrefs = {
+  minimizeToTray: true,
+  launchOnStartup: false,
+};
+
 const EMPTY_STATS: ActivityStats = {
   totalLikes: 0,
   totalUnlikes: 0,
+  totalDislikes: 0,
+  totalUndislikes: 0,
   totalBookmarks: 0,
   totalUnbookmarks: 0,
   totalFollows: 0,
   totalUnfollows: 0,
+  totalComments: 0,
   totalRecords: 0,
   archiveRecords: 0,
   liveRecords: 0,
@@ -103,6 +122,13 @@ const EMPTY_DB: DatabaseInfo = {
   lastBackupAt: null,
 };
 
+interface SavedUiPrefs {
+  section?: WorkspaceSection;
+  sortOrder?: 'newest' | 'oldest';
+  compactSidebar?: boolean;
+  viewOptions?: Partial<ActivityViewOptions>;
+}
+
 function readInitialRoute(desktop: boolean): 'landing' | 'app' {
   if (desktop) return 'app';
   if (typeof window !== 'undefined') {
@@ -113,19 +139,27 @@ function readInitialRoute(desktop: boolean): 'landing' | 'app' {
   return 'landing';
 }
 
-function readSavedPrefs(): { section?: WorkspaceSection; sortOrder?: 'newest' | 'oldest' } {
+function readSavedPrefs(): SavedUiPrefs {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
     if (!raw) return {};
-    return JSON.parse(raw) as { section?: WorkspaceSection; sortOrder?: 'newest' | 'oldest' };
+    return JSON.parse(raw) as SavedUiPrefs;
   } catch {
     return {};
   }
 }
 
-function savePrefs(section: WorkspaceSection, sortOrder: 'newest' | 'oldest') {
+function savePrefs(
+  section: WorkspaceSection,
+  sortOrder: 'newest' | 'oldest',
+  compactSidebar: boolean,
+  viewOptions: ActivityViewOptions
+) {
   try {
-    localStorage.setItem(PREFS_KEY, JSON.stringify({ section, sortOrder }));
+    localStorage.setItem(
+      PREFS_KEY,
+      JSON.stringify({ section, sortOrder, compactSidebar, viewOptions })
+    );
   } catch {
     // Ignore storage failures
   }
@@ -145,6 +179,11 @@ export default function App() {
 
   const [route, setRoute] = useState<'landing' | 'app'>(() => readInitialRoute(isDesktop));
   const [section, setSection] = useState<WorkspaceSection>(saved.section ?? 'dashboard');
+  const [compactSidebar, setCompactSidebar] = useState<boolean>(saved.compactSidebar ?? false);
+  const [viewOptions, setViewOptions] = useState<ActivityViewOptions>({
+    ...DEFAULT_VIEW_OPTIONS,
+    ...saved.viewOptions,
+  });
   const [filter, setFilter] = useState<ActivityFilter>({
     ...DEFAULT_FILTER,
     sortOrder: saved.sortOrder ?? 'newest',
@@ -158,6 +197,7 @@ export default function App() {
   const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
   const [browsers, setBrowsers] = useState<BrowserInfo[]>([]);
   const [bridgeConfig, setBridgeConfig] = useState<BridgeConfig>(EMPTY_BRIDGE);
+  const [desktopPrefs, setDesktopPrefs] = useState<DesktopPrefs>(DEFAULT_DESKTOP_PREFS);
   const [diagnostics, setDiagnostics] = useState<ExtensionDiagnostics>(EMPTY_DIAGNOSTICS);
   const [dbInfo, setDbInfo] = useState<DatabaseInfo>(EMPTY_DB);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -166,7 +206,6 @@ export default function App() {
     setContextMenu({ x, y, items });
   }, []);
 
-  // Sync hash navigation
   useEffect(() => {
     if (isDesktop) {
       if (window.location.hash !== '#/app') {
@@ -181,7 +220,6 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, [isDesktop]);
 
-  // Global context menu suppression, external link interception, and Tauri memory trimming
   useEffect(() => {
     const suppressNativeMenu = (e: MouseEvent) => {
       e.preventDefault();
@@ -214,11 +252,11 @@ export default function App() {
   }, [isDesktop]);
 
   useEffect(() => {
-    savePrefs(section, filter.sortOrder);
-  }, [section, filter.sortOrder]);
+    savePrefs(section, filter.sortOrder, compactSidebar, viewOptions);
+  }, [section, filter.sortOrder, compactSidebar, viewOptions]);
 
   const refreshAll = useCallback(async () => {
-    const [nextStats, recentPage, runs, detected, cfg, diag, db] = await Promise.all([
+    const [nextStats, recentPage, runs, detected, cfg, diag, db, dPrefs] = await Promise.all([
       desktopBridge.getStats(),
       desktopBridge.queryActivities({ ...DEFAULT_FILTER, pageSize: 8 }),
       desktopBridge.getImportRuns(),
@@ -226,6 +264,7 @@ export default function App() {
       desktopBridge.getBridgeConfig(),
       desktopBridge.getExtensionDiagnostics(),
       desktopBridge.getDatabaseInfo(),
+      desktopBridge.getDesktopPrefs(),
     ]);
     setStats(nextStats);
     setRecentActivities(recentPage.items);
@@ -234,6 +273,7 @@ export default function App() {
     setBridgeConfig(cfg);
     setDiagnostics(diag);
     setDbInfo(db);
+    setDesktopPrefs(dPrefs);
   }, []);
 
   const refreshActivities = useCallback(async (activeFilter: ActivityFilter) => {
@@ -256,7 +296,11 @@ export default function App() {
     void refreshActivities(filter);
   }, [route, filter, refreshActivities]);
 
-  // Listen to Tauri push updates from Rust sync server / archive importer
+  const filterRef = useRef<ActivityFilter>(filter);
+  useEffect(() => {
+    filterRef.current = filter;
+  }, [filter]);
+
   useEffect(() => {
     if (!isDesktop) return;
     let unlistenProgress = () => {};
@@ -272,7 +316,7 @@ export default function App() {
       .onActivitiesUpdated(() => {
         setImportProgress(null);
         void refreshAll();
-        void refreshActivities(filter);
+        void refreshActivities(filterRef.current);
       })
       .then((fn) => {
         unlistenUpdated = fn;
@@ -281,7 +325,7 @@ export default function App() {
       unlistenProgress();
       unlistenUpdated();
     };
-  }, [isDesktop, filter, refreshAll, refreshActivities]);
+  }, [isDesktop, refreshAll, refreshActivities]);
 
   const navigateToApp = () => {
     window.location.hash = '#/app';
@@ -321,6 +365,11 @@ export default function App() {
       if (diag) setDiagnostics(diag);
       throw err;
     }
+  };
+
+  const handleUpdateDesktopPrefs = async (partial: Partial<DesktopPrefs>) => {
+    const updated = await desktopBridge.updateDesktopPrefs(partial);
+    setDesktopPrefs(updated);
   };
 
   const handleRotateSecret = async () => {
@@ -401,7 +450,9 @@ export default function App() {
         <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
           <nav
             aria-label="Workspace navigation"
-            className="md:w-[240px] shrink-0 border-b md:border-b-0 md:border-r border-neutral-800 bg-black flex flex-col justify-between"
+            className={`${
+              compactSidebar ? 'md:w-[52px]' : 'md:w-[240px]'
+            } shrink-0 border-b md:border-b-0 md:border-r border-neutral-800 bg-black flex flex-col justify-between transition-[width] duration-150`}
           >
             <div className="grid grid-cols-3 sm:grid-cols-5 md:flex md:flex-col divide-y-0 md:divide-y md:divide-neutral-900">
               {NAV_ITEMS.map((item) => {
@@ -419,8 +470,12 @@ export default function App() {
                   <button
                     key={item.id}
                     type="button"
+                    aria-label={item.label}
+                    title={item.label}
                     onClick={() => setSection(item.id)}
-                    className={`px-3 py-2.5 text-xs flex items-center justify-center md:justify-between gap-2 whitespace-nowrap shrink-0 border-r border-b md:border-r-0 md:border-b-0 border-neutral-900 text-left transition-colors cursor-pointer ${
+                    className={`px-3 py-2.5 text-xs flex items-center ${
+                      compactSidebar ? 'justify-center' : 'justify-center md:justify-between'
+                    } gap-2 whitespace-nowrap shrink-0 border-r border-b md:border-r-0 md:border-b-0 border-neutral-900 text-left transition-colors cursor-pointer ${
                       active
                         ? 'bg-neutral-900 text-white font-medium'
                         : 'bg-black text-neutral-300 hover:bg-neutral-950 hover:text-white'
@@ -428,9 +483,9 @@ export default function App() {
                   >
                     <span className="flex items-center gap-2 min-w-0">
                       <Icon className="w-3.5 h-3.5 shrink-0" strokeWidth={1.6} />
-                      <span className="truncate">{item.label}</span>
+                      {!compactSidebar && <span className="truncate">{item.label}</span>}
                     </span>
-                    {countText !== null && (
+                    {!compactSidebar && countText !== null && (
                       <span className="hidden md:inline font-mono text-[10.5px] text-neutral-500 tabular-nums shrink-0">
                         {countText}
                       </span>
@@ -440,22 +495,42 @@ export default function App() {
               })}
             </div>
 
-            <div className="hidden md:block p-3 border-t border-neutral-800 bg-black font-mono text-[10.5px] text-neutral-500 space-y-1.5">
-              <div className="uppercase tracking-[0.08em] text-neutral-400">Local Vault</div>
-              <div className="flex items-center justify-between gap-2 tabular-nums">
-                <span>Stored</span>
-                <span className="text-neutral-200">{stats.totalRecords.toLocaleString()}</span>
-              </div>
-              <div className="flex items-center justify-between gap-2 tabular-nums">
-                <span>Queue</span>
-                <span className="text-neutral-200">{stats.pendingSyncCount.toLocaleString()}</span>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span>Target</span>
-                <span className="text-neutral-300 truncate">
-                  {stats.lastBrowser ?? 'Opera GX / Chromium'}
-                </span>
-              </div>
+            <div className="hidden md:flex flex-col border-t border-neutral-800 bg-black">
+              {!compactSidebar && (
+                <div className="p-3 border-b border-neutral-900 font-mono text-[10.5px] text-neutral-500 space-y-1.5">
+                  <div className="uppercase tracking-[0.08em] text-neutral-400">Local Vault</div>
+                  <div className="flex items-center justify-between gap-2 tabular-nums">
+                    <span>Stored</span>
+                    <span className="text-neutral-200">{stats.totalRecords.toLocaleString()}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 tabular-nums">
+                    <span>Queue</span>
+                    <span className="text-neutral-200">{stats.pendingSyncCount.toLocaleString()}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span>Target</span>
+                    <span className="text-neutral-300 truncate">
+                      {stats.lastBrowser ?? 'Opera GX / Chromium'}
+                    </span>
+                  </div>
+                </div>
+              )}
+              <button
+                type="button"
+                aria-label={compactSidebar ? 'Expand sidebar' : 'Collapse sidebar'}
+                aria-pressed={compactSidebar}
+                onClick={() => setCompactSidebar((prev) => !prev)}
+                className={`h-8 px-3 flex items-center ${
+                  compactSidebar ? 'justify-center' : 'justify-between'
+                } text-[11px] font-mono text-neutral-400 hover:bg-neutral-950 hover:text-white cursor-pointer`}
+              >
+                {!compactSidebar && <span>Compact Rail</span>}
+                {compactSidebar ? (
+                  <PanelLeftOpen className="w-3.5 h-3.5 shrink-0" strokeWidth={1.6} />
+                ) : (
+                  <PanelLeftClose className="w-3.5 h-3.5 shrink-0" strokeWidth={1.6} />
+                )}
+              </button>
             </div>
           </nav>
 
@@ -471,9 +546,9 @@ export default function App() {
               </span>
             </div>
 
-            <div className="relative flex-1 min-h-0 overflow-y-auto bg-[#0a0a0a]">
-              <div className="pointer-events-none fixed md:absolute inset-0 bg-quota-pattern opacity-45" />
-              <div className="relative z-10 p-4 sm:p-6">
+            <div className="relative flex-1 min-h-0 overflow-hidden bg-[#0a0a0a]">
+              <div className="pointer-events-none absolute inset-0 bg-quota-pattern opacity-45 transform-gpu" />
+              <div className="relative z-10 h-full overflow-y-auto p-4 sm:p-6">
                 {section === 'dashboard' && (
                   <DashboardView
                     stats={stats}
@@ -485,8 +560,10 @@ export default function App() {
                   <ActivityView
                     pageData={activityPage}
                     filter={filter}
+                    viewOptions={viewOptions}
                     loading={activityLoading}
                     onFilterChange={setFilter}
+                    onViewOptionsChange={setViewOptions}
                     onDeleteIds={handleDeleteIds}
                     onExport={handleExportFiltered}
                     onOpenContextMenu={openContextMenu}
@@ -515,10 +592,12 @@ export default function App() {
                   <SettingsView
                     dbInfo={dbInfo}
                     bridgeConfig={bridgeConfig}
+                    desktopPrefs={desktopPrefs}
                     onRefresh={async () => {
                       await Promise.all([refreshAll(), refreshActivities(filter)]);
                     }}
                     onUpdateBridgeConfig={handleUpdateBridgeConfig}
+                    onUpdateDesktopPrefs={handleUpdateDesktopPrefs}
                     onExportAll={handleExportAll}
                   />
                 )}

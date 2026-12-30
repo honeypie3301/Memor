@@ -1,14 +1,32 @@
-export type PlatformId = 'x' | (string & {});
+export type PlatformId = 'x' | 'bsky' | 'youtube' | (string & {});
 
 export type ActivityEventType =
   | 'like'
   | 'unlike'
+  | 'dislike'
+  | 'undislike'
   | 'bookmark'
   | 'unbookmark'
   | 'follow'
-  | 'unfollow';
+  | 'unfollow'
+  | 'comment';
 
 export type SourceOrigin = 'live_extension' | 'archive_import';
+
+export type ActivityLayoutMode = 'list' | 'table' | 'cards';
+export type ActivityDensity = 'ultra' | 'compact' | 'standard';
+
+export interface ActivityViewOptions {
+  layoutMode: ActivityLayoutMode;
+  density: ActivityDensity;
+  showMeta: boolean;
+  truncateText: boolean;
+}
+
+export interface DesktopPrefs {
+  minimizeToTray: boolean;
+  launchOnStartup: boolean;
+}
 
 export interface SocialPlatformDescriptor {
   id: PlatformId;
@@ -65,10 +83,13 @@ export interface ActivityPage {
 export interface ActivityStats {
   totalLikes: number;
   totalUnlikes: number;
+  totalDislikes: number;
+  totalUndislikes: number;
   totalBookmarks: number;
   totalUnbookmarks: number;
   totalFollows: number;
   totalUnfollows: number;
+  totalComments: number;
   totalRecords: number;
   archiveRecords: number;
   liveRecords: number;

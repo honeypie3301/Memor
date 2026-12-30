@@ -64,3 +64,30 @@ test('parseXArchiveZipBytes extracts account metadata, likes, following, and boo
   assert.equal(result.events.every((e) => e.activityAt === null), true);
   assert.equal(result.detectedFiles.length, 4);
 });
+
+test('parseLikesEntries extracts rich hasMedia and quotedPostUrl metadata when present', () => {
+  const likeRes = parseArchiveFileEntry(
+    'data/like.js',
+    `window.YTD.like.part0 = [
+      {
+        "like": {
+          "tweetId": "555",
+          "fullText": "Check this media and quote",
+          "expandedUrl": "https://x.com/alice/status/555/photo/1",
+          "extendedEntities": {
+            "media": [{ "type": "photo" }],
+            "urls": [{ "expanded_url": "https://x.com/bob/status/666" }]
+          }
+        }
+      }
+    ]`,
+    '2026-12-30T00:00:00.000Z'
+  );
+  assert.equal(likeRes.events.length, 1);
+  const meta = JSON.parse(likeRes.events[0].rawMeta || '{}') as {
+    hasMedia?: boolean;
+    quotedPostUrl?: string;
+  };
+  assert.equal(meta.hasMedia, true);
+  assert.equal(meta.quotedPostUrl, 'https://x.com/bob/status/666');
+});

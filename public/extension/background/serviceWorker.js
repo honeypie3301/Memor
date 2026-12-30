@@ -1,14 +1,21 @@
 import {
   acknowledgeEvents,
   enqueueEvent,
+  enqueueEventsBatch,
   getPendingBatch,
   getPendingCount,
 } from '../storage/queue.js';
-import { detectBrowserName } from '../content/observerLogic.js';
+import { detectBrowserName, isSupportedPlatformUrl } from '../content/observerLogic.js';
 import { executeSyncCycle } from './syncLogic.js';
 
 const SYNC_ALARM_NAME = 'xal_periodic_sync';
 const DEFAULT_PORT = 47832;
+const SUPPORTED_TAB_URLS = [
+  'https://x.com/*',
+  'https://twitter.com/*',
+  'https://bsky.app/*',
+  'https://www.youtube.com/*',
+];
 
 let syncInFlight = false;
 let resyncRequested = false;
@@ -124,12 +131,10 @@ export async function runSyncCycle() {
   }
 }
 
-async function injectIntoOpenXTabs() {
+async function injectIntoSupportedTabs() {
   if (!chrome.tabs?.query || !chrome.scripting?.executeScript) return;
   try {
-    const tabs = await chrome.tabs.query({
-      url: ['https://x.com/*', 'https://twitter.com/*'],
-    });
+    const tabs = await chrome.tabs.query({ url: SUPPORTED_TAB_URLS });
     for (const tab of tabs) {
       if (typeof tab.id === 'number') {
         await chrome.scripting
@@ -154,13 +159,13 @@ async function ensureAlarm() {
 
 chrome.runtime.onInstalled.addListener(() => {
   ensureAlarm();
-  injectIntoOpenXTabs();
+  injectIntoSupportedTabs();
   runSyncCycle();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   ensureAlarm();
-  injectIntoOpenXTabs();
+  injectIntoSupportedTabs();
   runSyncCycle();
 });
 
@@ -172,11 +177,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 if (chrome.tabs?.onUpdated) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    if (
-      changeInfo.status === 'complete' &&
-      typeof tab?.url === 'string' &&
-      (tab.url.startsWith('https://x.com/') || tab.url.startsWith('https://twitter.com/'))
-    ) {
+    if (changeInfo.status === 'complete' && isSupportedPlatformUrl(tab?.url)) {
       if (chrome.scripting?.executeScript) {
         chrome.scripting
           .executeScript({
@@ -232,11 +233,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === 'XAL_RECORD_BATCH' && Array.isArray(message.events)) {
     (async () => {
-      for (const ev of message.events) {
-        if (ev && typeof ev === 'object') {
-          await enqueueEvent(ev);
-        }
-      }
+      const queuedCount = await enqueueEventsBatch(message.events);
       const count = await getPendingCount();
       await updateBadge(count);
       const config = await getBridgeConfig();
@@ -244,7 +241,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       await reportQueueCountBestEffort(config, browser, count);
       const syncResult = await runSyncCycle();
       const finalCount = await getPendingCount();
-      sendResponse({ queued: message.events.length, pendingCount: syncResult.pendingCount ?? finalCount });
+      sendResponse({ queued: queuedCount, pendingCount: syncResult.pendingCount ?? finalCount });
     })().catch((err) => {
       sendResponse({ queued: 0, error: err instanceof Error ? err.message : 'Batch queue error' });
     });
@@ -279,12 +276,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         currentWindow: true,
       });
       const tab = tabs?.[0];
-      if (
-        !tab?.id ||
-        typeof tab.url !== 'string' ||
-        (!tab.url.startsWith('https://x.com/') && !tab.url.startsWith('https://twitter.com/'))
-      ) {
-        sendResponse({ ok: false, error: 'Open an x.com tab first to scan visible liked posts.' });
+      if (!tab?.id || !isSupportedPlatformUrl(tab.url)) {
+        sendResponse({ ok: false, error: 'Open an X, Bluesky, or YouTube tab first to scan visible liked items.' });
         return;
       }
       if (chrome.scripting?.executeScript) {

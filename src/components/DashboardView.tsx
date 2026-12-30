@@ -1,5 +1,7 @@
 import { ArrowUpRight } from 'lucide-react';
 import { openExternalUrl } from '../desktopBridge';
+import { getActivityDisplayText } from '../lib/activityStore';
+import { getPlatformLabel } from '../lib/platforms/registry';
 import type { ActivityEvent, ActivityStats } from '../types/activity';
 
 export type WorkspaceSection = 'dashboard' | 'activity' | 'import' | 'extension' | 'settings';
@@ -10,33 +12,41 @@ interface DashboardViewProps {
   onNavigate: (section: WorkspaceSection) => void;
 }
 
+const DASHBOARD_DATE_FMT = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric',
+  month: 'short',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+});
+
 function formatIso(iso: string | null): string {
   if (!iso) return 'Never';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString(undefined, {
-    year: 'numeric',
-    month: 'short',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return DASHBOARD_DATE_FMT.format(d);
 }
 
-function formatEventLabel(type: ActivityEvent['eventType']): string {
+function formatEventLabel(type: ActivityEvent['eventType'], platform?: string): string {
   switch (type) {
     case 'like':
       return 'LIKED';
     case 'unlike':
       return 'UNLIKED';
+    case 'dislike':
+      return 'DISLIKED';
+    case 'undislike':
+      return 'UNDISLIKED';
     case 'bookmark':
       return 'BOOKMARKED';
     case 'unbookmark':
       return 'REMOVED BOOKMARK';
     case 'follow':
-      return 'FOLLOWED';
+      return platform === 'youtube' ? 'SUBSCRIBED' : 'FOLLOWED';
     case 'unfollow':
-      return 'UNFOLLOWED';
+      return platform === 'youtube' ? 'UNSUBSCRIBED' : 'UNFOLLOWED';
+    case 'comment':
+      return 'COMMENTED';
   }
 }
 
@@ -79,7 +89,9 @@ export function DashboardView({ stats, recentActivities, onNavigate }: Dashboard
             {stats.totalLikes.toLocaleString()}
           </div>
           <div className="mt-1 font-mono text-[11px] text-neutral-500 tabular-nums">
-            {stats.totalUnlikes.toLocaleString()} unlikes logged
+            {stats.totalDislikes > 0
+              ? `${stats.totalUnlikes.toLocaleString()} unlikes · ${stats.totalDislikes.toLocaleString()} dislikes`
+              : `${stats.totalUnlikes.toLocaleString()} unlikes logged`}
           </div>
         </div>
 
@@ -103,7 +115,9 @@ export function DashboardView({ stats, recentActivities, onNavigate }: Dashboard
             {stats.totalFollows.toLocaleString()}
           </div>
           <div className="mt-1 font-mono text-[11px] text-neutral-500 tabular-nums">
-            {stats.totalUnfollows.toLocaleString()} unfollows logged
+            {stats.totalComments > 0
+              ? `${stats.totalUnfollows.toLocaleString()} unfollows · ${stats.totalComments.toLocaleString()} comments`
+              : `${stats.totalUnfollows.toLocaleString()} unfollows logged`}
           </div>
         </div>
 
@@ -160,7 +174,7 @@ export function DashboardView({ stats, recentActivities, onNavigate }: Dashboard
           <div className="py-12 px-6 text-center">
             <h4 className="font-editorial text-2xl text-white">No Activity Recorded Yet</h4>
             <p className="mt-2 text-xs text-neutral-400 max-w-md mx-auto leading-relaxed">
-              Install the browser extension or import an X account archive ZIP to populate your local database.
+              Install the browser extension for X, Bluesky, and YouTube or import an X account archive ZIP to populate your local database.
             </p>
             <div className="mt-5 flex items-center justify-center gap-3">
               <button
@@ -183,6 +197,7 @@ export function DashboardView({ stats, recentActivities, onNavigate }: Dashboard
           <div className="divide-y divide-neutral-900">
             {recentActivities.map((ev) => {
               const externalUrl = ev.postUrl || ev.targetUrl;
+              const platformLabel = getPlatformLabel(ev.platform);
               const subject =
                 ev.eventType === 'follow' || ev.eventType === 'unfollow'
                   ? `@${ev.targetUsername ?? 'unknown'}`
@@ -190,18 +205,22 @@ export function DashboardView({ stats, recentActivities, onNavigate }: Dashboard
                     ? `@${ev.postAuthorHandle}`
                     : ev.postId
                       ? `Post ${ev.postId}`
-                      : 'X Post';
+                      : `${platformLabel} Post`;
 
               return (
                 <div
                   key={ev.id}
-                  className="cv-row px-4 py-3 flex items-start justify-between gap-4 bg-black hover:bg-neutral-950 transition-colors"
+                  className="cv-row px-4 py-2 flex items-start justify-between gap-4 bg-black hover:bg-neutral-950"
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-neutral-400">
-                      <span className="text-white font-medium">{formatEventLabel(ev.eventType)}</span>
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-neutral-400">
+                      <span className="text-white font-medium">
+                        {formatEventLabel(ev.eventType, ev.platform)}
+                      </span>
                       <span aria-hidden="true">·</span>
-                      <span>{subject}</span>
+                      <span>{platformLabel}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-neutral-200">{subject}</span>
                       <span aria-hidden="true">·</span>
                       <span>{ev.sourceOrigin === 'archive_import' ? 'Archive Import' : 'Live Extension'}</span>
                       {ev.sourceBrowser && (
@@ -211,22 +230,20 @@ export function DashboardView({ stats, recentActivities, onNavigate }: Dashboard
                         </>
                       )}
                     </div>
-                    <p className="mt-1 text-[12.5px] text-neutral-300 line-clamp-2 leading-snug">
-                      {ev.postText ??
-                        (ev.targetDisplayName
-                          ? `${ev.targetDisplayName} (@${ev.targetUsername ?? 'unknown'})`
-                          : ev.targetUrl ?? 'No post text recorded in source.')}
+                    <p className="mt-0.5 text-[12px] text-neutral-300 line-clamp-2 leading-snug">
+                      {getActivityDisplayText(ev)}
                     </p>
                   </div>
-                  <div className="shrink-0 flex flex-col items-end gap-1.5">
-                    <span className="font-mono text-[10.5px] text-neutral-500 tabular-nums">
+                  <div className="shrink-0 flex flex-col items-end gap-1">
+                    <span className="font-mono text-[10px] text-neutral-500 tabular-nums">
                       {ev.activityAt ? formatIso(ev.activityAt) : 'Unknown date'}
                     </span>
                     {externalUrl && (
                       <button
                         type="button"
+                        aria-label={`Open on ${platformLabel}`}
                         onClick={() => openExternalUrl(externalUrl)}
-                        className="inline-flex items-center gap-1 font-mono text-[10.5px] text-neutral-400 hover:text-white cursor-pointer"
+                        className="inline-flex items-center gap-1 font-mono text-[10px] text-neutral-400 hover:text-white cursor-pointer"
                       >
                         <span>Open</span>
                         <ArrowUpRight className="w-3 h-3" strokeWidth={1.6} />

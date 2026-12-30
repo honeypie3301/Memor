@@ -69,10 +69,12 @@ test('platform registry supports extensible social platforms alongside X', () =>
   ];
 
   const options = collectPlatformOptions(events);
-  assert.deepEqual(
-    options.map((o) => o.value),
-    ['all', 'x', 'bluesky']
-  );
+  const values = options.map((o) => o.value);
+  assert.equal(values[0], 'all');
+  assert.ok(values.includes('x'));
+  assert.ok(values.includes('bsky'));
+  assert.ok(values.includes('youtube'));
+  assert.ok(values.includes('bluesky'));
 
   const bskyOnly = filterAndPaginateActivities(events, {
     search: '',

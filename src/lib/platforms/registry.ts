@@ -22,8 +22,47 @@ export interface RegisteredSocialPlatform extends SocialPlatformDescriptor {
 const platformRegistry = new Map<string, RegisteredSocialPlatform>();
 
 export function registerSocialPlatform(platform: RegisteredSocialPlatform): void {
-  platformRegistry.set(platform.id.toLowerCase(), platform);
+  const key = platform.id.toLowerCase();
+  const existing = platformRegistry.get(key);
+  platformRegistry.set(key, existing ? { ...existing, ...platform } : platform);
 }
+
+registerSocialPlatform({
+  id: 'x',
+  label: 'X (Twitter)',
+  hostPatterns: ['https://x.com/*', 'https://twitter.com/*'],
+  archiveSupport: true,
+  liveExtensionSupport: true,
+  supportedEvents: ['like', 'unlike', 'bookmark', 'unbookmark', 'follow', 'unfollow'],
+});
+
+registerSocialPlatform({
+  id: 'bsky',
+  label: 'Bluesky',
+  hostPatterns: ['https://bsky.app/*'],
+  archiveSupport: false,
+  liveExtensionSupport: true,
+  supportedEvents: ['like', 'unlike', 'bookmark', 'unbookmark', 'follow', 'unfollow'],
+});
+
+registerSocialPlatform({
+  id: 'youtube',
+  label: 'YouTube',
+  hostPatterns: ['https://www.youtube.com/*'],
+  archiveSupport: false,
+  liveExtensionSupport: true,
+  supportedEvents: [
+    'like',
+    'unlike',
+    'dislike',
+    'undislike',
+    'bookmark',
+    'unbookmark',
+    'follow',
+    'unfollow',
+    'comment',
+  ],
+});
 
 export function getRegisteredPlatforms(): RegisteredSocialPlatform[] {
   return Array.from(platformRegistry.values());

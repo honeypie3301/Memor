@@ -23,13 +23,23 @@ function openQueueDb() {
 }
 
 export async function enqueueEvent(event) {
+  return enqueueEventsBatch(event ? [event] : []);
+}
+
+export async function enqueueEventsBatch(events) {
+  if (!Array.isArray(events) || events.length === 0) return 0;
+  const valid = events.filter((ev) => ev && typeof ev === 'object' && typeof ev.id === 'string' && ev.id.length > 0);
+  if (valid.length === 0) return 0;
+
   const db = await openQueueDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite');
     const store = tx.objectStore(STORE_NAME);
-    store.put(event);
-    tx.oncomplete = () => resolve(true);
-    tx.onerror = () => reject(tx.error || new Error('Failed to persist event to queue'));
+    for (const ev of valid) {
+      store.put(ev);
+    }
+    tx.oncomplete = () => resolve(valid.length);
+    tx.onerror = () => reject(tx.error || new Error('Failed to persist batch to queue'));
   });
 }
 

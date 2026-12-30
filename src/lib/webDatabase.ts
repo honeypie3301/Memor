@@ -16,6 +16,7 @@ import type {
   BridgeConfig,
   BrowserInfo,
   DatabaseInfo,
+  DesktopPrefs,
   ExtensionDiagnostics,
   ImportRun,
 } from '../types/activity';
@@ -46,6 +47,7 @@ const SEED_ACTIVITIES: ActivityEvent[] = [
     capturedAt: '2026-12-29T18:42:11.000Z',
     sourceBrowser: 'opera_gx',
     dedupeKey: 'live:like:1874192011402190848:seed1',
+    rawMeta: JSON.stringify({ platform: 'x', hasMedia: true }),
   },
   {
     id: 'evt_seed_02',
@@ -147,6 +149,52 @@ const SEED_ACTIVITIES: ActivityEvent[] = [
     sourceBrowser: 'x_archive',
     dedupeKey: 'archive:follow:user:eff',
   },
+  {
+    id: 'evt_seed_07',
+    platform: 'bsky',
+    eventType: 'like',
+    sourceOrigin: 'live_extension',
+    accountUsername: 'local.bsky.social',
+    accountDisplayName: 'Local Archive',
+    postId: '3lbk9q2z1w',
+    postUrl: 'https://bsky.app/profile/atproto.com/post/3lbk9q2z1w',
+    postText: 'AT Protocol repositories remain portable across PDS hosts cleanly.',
+    postAuthorHandle: 'atproto.com',
+    postAuthorName: 'AT Protocol',
+    targetUsername: null,
+    targetDisplayName: null,
+    targetUrl: null,
+    activityAt: '2026-12-29T14:10:00.000Z',
+    capturedAt: '2026-12-29T14:10:01.000Z',
+    sourceBrowser: 'opera_gx',
+    dedupeKey: 'live:bsky:like:3lbk9q2z1w:seed7',
+    rawMeta: JSON.stringify({
+      platform: 'bsky',
+      hasMedia: false,
+      quotedPostUrl: 'https://bsky.app/profile/pfrazee.com/post/3l7x9q2a',
+    }),
+  },
+  {
+    id: 'evt_seed_08',
+    platform: 'youtube',
+    eventType: 'bookmark',
+    sourceOrigin: 'live_extension',
+    accountUsername: null,
+    accountDisplayName: null,
+    postId: 'dQw4w9WgXcQ',
+    postUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    postText: 'SQLite FTS5 Virtual Tables & Prefix Token Indexing Deep Dive',
+    postAuthorHandle: 'systemseng',
+    postAuthorName: 'Systems Engineering',
+    targetUsername: null,
+    targetDisplayName: null,
+    targetUrl: null,
+    activityAt: '2026-12-28T20:15:00.000Z',
+    capturedAt: '2026-12-28T20:15:01.000Z',
+    sourceBrowser: 'chrome',
+    dedupeKey: 'live:youtube:bookmark:dQw4w9WgXcQ:seed8',
+    rawMeta: JSON.stringify({ platform: 'youtube', hasMedia: true }),
+  },
 ];
 
 const SEED_IMPORT_RUNS: ImportRun[] = [
@@ -219,34 +267,53 @@ async function getAllFromStore<T>(storeName: string): Promise<T[]> {
 }
 
 export async function ensureWebSeeded(): Promise<void> {
-  const initialized = await getMeta<boolean>('seeded_v1');
-  if (initialized) return;
+  const initializedV2 = await getMeta<boolean>('seeded_v2');
+  if (initializedV2) return;
+  const initializedV1 = await getMeta<boolean>('seeded_v1');
 
   const db = await openDb();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction([STORE_ACTIVITIES, STORE_IMPORTS, STORE_META], 'readwrite');
     const actStore = tx.objectStore(STORE_ACTIVITIES);
-    for (const ev of SEED_ACTIVITIES) {
-      actStore.put(ev);
-    }
-    const impStore = tx.objectStore(STORE_IMPORTS);
-    for (const run of SEED_IMPORT_RUNS) {
-      impStore.put(run);
-    }
     const metaStore = tx.objectStore(STORE_META);
-    metaStore.put({ key: 'seeded_v1', value: true });
-    metaStore.put({ key: 'last_sync_at', value: '2026-12-29T18:42:11.000Z' });
-    metaStore.put({ key: 'last_browser', value: 'opera_gx' });
-    metaStore.put({
-      key: 'bridge_config',
-      value: {
-        port: 47832,
-        secret: 'web-preview-generate-on-desktop',
-        allowedExtensionIds: [],
-        autoStartBridge: true,
-        extensionDirPath: '%LOCALAPPDATA%\\Memor\\extension',
-      } satisfies BridgeConfig,
-    });
+
+    if (initializedV1) {
+      for (const ev of SEED_ACTIVITIES) {
+        if (ev.id === 'evt_seed_01' || ev.id === 'evt_seed_07' || ev.id === 'evt_seed_08') {
+          actStore.put(ev);
+        }
+      }
+      metaStore.put({ key: 'seeded_v2', value: true });
+    } else {
+      for (const ev of SEED_ACTIVITIES) {
+        actStore.put(ev);
+      }
+      const impStore = tx.objectStore(STORE_IMPORTS);
+      for (const run of SEED_IMPORT_RUNS) {
+        impStore.put(run);
+      }
+      metaStore.put({ key: 'seeded_v1', value: true });
+      metaStore.put({ key: 'seeded_v2', value: true });
+      metaStore.put({ key: 'last_sync_at', value: '2026-12-29T18:42:11.000Z' });
+      metaStore.put({ key: 'last_browser', value: 'opera_gx' });
+      metaStore.put({
+        key: 'bridge_config',
+        value: {
+          port: 47832,
+          secret: 'web-preview-generate-on-desktop',
+          allowedExtensionIds: [],
+          autoStartBridge: true,
+          extensionDirPath: '%LOCALAPPDATA%\\Memor\\extension',
+        } satisfies BridgeConfig,
+      });
+      metaStore.put({
+        key: 'desktop_prefs',
+        value: {
+          minimizeToTray: true,
+          launchOnStartup: false,
+        } satisfies DesktopPrefs,
+      });
+    }
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
@@ -331,7 +398,7 @@ export async function webImportFiles(
     }
   }
 
-  const { inserted, duplicateCount } = deduplicateActivities(existing, collected);
+  const { inserted, enriched, duplicateCount } = deduplicateActivities(existing, collected);
 
   const db = await openDb();
   const run: ImportRun = {
@@ -351,6 +418,9 @@ export async function webImportFiles(
     const tx = db.transaction([STORE_ACTIVITIES, STORE_IMPORTS], 'readwrite');
     const actStore = tx.objectStore(STORE_ACTIVITIES);
     for (const ev of inserted) {
+      actStore.put(ev);
+    }
+    for (const ev of enriched) {
       actStore.put(ev);
     }
     tx.objectStore(STORE_IMPORTS).put(run);
@@ -455,6 +525,7 @@ export async function webResetPreviewData(clearOnly = false): Promise<void> {
     tx.objectStore(STORE_ACTIVITIES).clear();
     tx.objectStore(STORE_IMPORTS).clear();
     tx.objectStore(STORE_META).put({ key: 'seeded_v1', value: clearOnly });
+    tx.objectStore(STORE_META).put({ key: 'seeded_v2', value: clearOnly });
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
@@ -486,6 +557,24 @@ export async function webUpdateBridgeConfig(partial: Partial<BridgeConfig>): Pro
   const current = await webGetBridgeConfig();
   const next = { ...current, ...partial };
   await setMeta('bridge_config', next);
+  return next;
+}
+
+export async function webGetDesktopPrefs(): Promise<DesktopPrefs> {
+  await ensureWebSeeded();
+  const prefs = await getMeta<DesktopPrefs>('desktop_prefs');
+  return (
+    prefs ?? {
+      minimizeToTray: true,
+      launchOnStartup: false,
+    }
+  );
+}
+
+export async function webUpdateDesktopPrefs(partial: Partial<DesktopPrefs>): Promise<DesktopPrefs> {
+  const current = await webGetDesktopPrefs();
+  const next = { ...current, ...partial };
+  await setMeta('desktop_prefs', next);
   return next;
 }
 
@@ -570,7 +659,8 @@ export async function webGetExtensionDiagnostics(): Promise<ExtensionDiagnostics
     signals: [
       { signal: 'Like / Unlike (data-testid & aria-label)', matchedCount: 0, lastSeenAt: null, healthy: true },
       { signal: 'Bookmark / Remove (data-testid & aria-label)', matchedCount: 0, lastSeenAt: null, healthy: true },
-      { signal: 'Follow / Unfollow (state flip observer)', matchedCount: 0, lastSeenAt: null, healthy: true },
+      { signal: 'Follow / Subscribe (state flip observer)', matchedCount: 0, lastSeenAt: null, healthy: true },
+      { signal: 'YouTube Dislikes & Comments (video/comment observer)', matchedCount: 0, lastSeenAt: null, healthy: true },
     ],
     warnings: [
       'Running in Web Preview mode. Start Memor.exe on Windows to run the authenticated localhost bridge (127.0.0.1).',

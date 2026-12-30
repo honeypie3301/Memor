@@ -74,13 +74,13 @@ scanBtn.addEventListener('click', async () => {
       noticeBox.textContent =
         res.found > 0
           ? `Captured ${res.found} visible liked post(s) and synced.`
-          : 'No uncaptured liked posts visible on active X tab.';
+          : 'No uncaptured liked items visible on active tab.';
     } else if (res?.error) {
       noticeBox.textContent = res.error;
     }
   } finally {
     scanBtn.disabled = false;
-    scanBtn.textContent = 'Scan Open X Likes';
+    scanBtn.textContent = 'Scan Open Likes';
   }
 });
 

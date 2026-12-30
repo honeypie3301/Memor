@@ -64,10 +64,16 @@ pub struct ActivityPage {
 pub struct ActivityStats {
     pub total_likes: i64,
     pub total_unlikes: i64,
+    #[serde(default)]
+    pub total_dislikes: i64,
+    #[serde(default)]
+    pub total_undislikes: i64,
     pub total_bookmarks: i64,
     pub total_unbookmarks: i64,
     pub total_follows: i64,
     pub total_unfollows: i64,
+    #[serde(default)]
+    pub total_comments: i64,
     pub total_records: i64,
     pub archive_records: i64,
     pub live_records: i64,
@@ -171,3 +177,27 @@ pub struct DatabaseInfo {
     pub journal_mode: String,
     pub last_backup_at: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPrefs {
+    pub minimize_to_tray: bool,
+    pub launch_on_startup: bool,
+}
+
+impl Default for DesktopPrefs {
+    fn default() -> Self {
+        Self {
+            minimize_to_tray: true,
+            launch_on_startup: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPrefsPatch {
+    pub minimize_to_tray: Option<bool>,
+    pub launch_on_startup: Option<bool>,
+}
+

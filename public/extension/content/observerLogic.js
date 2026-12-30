@@ -1,7 +1,49 @@
 /**
- * Pure X DOM state-classification and metadata-extraction helpers.
+ * Pure DOM state-classification, readable-text extraction, and metadata helpers for X, Bluesky, and YouTube.
  * Designed to avoid single fragile selectors and verify real UI state transitions.
  */
+
+export function extractReadableText(root) {
+  if (!root) return '';
+  const children = root.childNodes;
+  if (!children || children.length === 0) {
+    return String(root.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  let out = '';
+  const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      out += node.nodeValue || '';
+      return;
+    }
+    if (node.nodeType === 1) {
+      const tag = (node.tagName || '').toUpperCase();
+      if (tag === 'IMG') {
+        const alt = typeof node.getAttribute === 'function' ? node.getAttribute('alt') : '';
+        if (alt) out += alt;
+        return;
+      }
+      if (tag === 'BR') {
+        out += ' ';
+        return;
+      }
+      const list = node.childNodes;
+      if (list && list.length > 0) {
+        for (let i = 0; i < list.length; i++) {
+          walk(list[i]);
+        }
+        return;
+      }
+      if (node.textContent) {
+        out += node.textContent;
+      }
+    }
+  };
+
+  walk(root);
+  return out.replace(/\s+/g, ' ').trim() || String(root.textContent || '').replace(/\s+/g, ' ').trim();
+}
 
 export function classifyControlState(signals) {
   const testId = (signals.dataTestId || '').toLowerCase();
@@ -63,6 +105,94 @@ export function classifyControlState(signals) {
   return null;
 }
 
+export function classifyBskyControlState(signals) {
+  const testId = (signals.dataTestId || '').toLowerCase();
+  const ariaLabel = (signals.ariaLabel || '').toLowerCase();
+  const ariaPressed = signals.ariaPressed;
+  const text = (signals.textContent || '').toLowerCase().trim();
+
+  if (testId === 'likebtn' || /\b(like|unlike)\b/.test(ariaLabel)) {
+    if (testId === 'likebtn' || /\blike\b/.test(ariaLabel) || /\bunlike\b/.test(ariaLabel)) {
+      const active =
+        ariaPressed === 'true' ||
+        /\bunlike\b|\bremove like\b/.test(ariaLabel) ||
+        /\bliked\b/.test(ariaLabel);
+      return { category: 'like', active, signal: active ? 'bsky:unlike' : 'bsky:like' };
+    }
+  }
+
+  if (testId === 'bookmarkbtn' || /\bbookmark\b/.test(ariaLabel)) {
+    const active =
+      ariaPressed === 'true' ||
+      /\bremove bookmark\b|\bbookmarked\b|\bsaved\b/.test(ariaLabel);
+    return { category: 'bookmark', active, signal: active ? 'bsky:unbookmark' : 'bsky:bookmark' };
+  }
+
+  if (
+    testId === 'followbtn' ||
+    /^(follow|following|unfollow)\b/.test(text) ||
+    /\b(follow|following)\b/.test(ariaLabel)
+  ) {
+    const active =
+      ariaPressed === 'true' ||
+      text.startsWith('following') ||
+      /\b(unfollow|following)\b/.test(ariaLabel);
+    return { category: 'follow', active, signal: active ? 'bsky:following' : 'bsky:follow' };
+  }
+
+  return null;
+}
+
+export function classifyYouTubeControlState(signals) {
+  const testId = (signals.dataTestId || '').toLowerCase();
+  const ariaLabel = (signals.ariaLabel || '').toLowerCase();
+  const ariaPressed = signals.ariaPressed;
+  const text = (signals.textContent || '').toLowerCase().trim();
+
+  // Check Dislike BEFORE Like so "dislike this video" never matches like
+  if (
+    testId.includes('dislike') ||
+    /\b(dislike|undislike|remove dislike|disliked)\b/.test(ariaLabel)
+  ) {
+    const active =
+      ariaPressed === 'true' ||
+      /\b(remove dislike|undislike|disliked)\b/.test(ariaLabel);
+    return { category: 'dislike', active, signal: active ? 'yt:disliked' : 'yt:dislike' };
+  }
+
+  if (
+    /\blike this (video|comment|reply|short)\b/.test(ariaLabel) ||
+    /\bremove like\b/.test(ariaLabel) ||
+    /\bunlike\b/.test(ariaLabel) ||
+    (/\blike\b/.test(ariaLabel) && !/\bdislike\b/.test(ariaLabel) && ariaPressed !== '')
+  ) {
+    const active = ariaPressed === 'true' || /\b(remove like|unlike|liked)\b/.test(ariaLabel);
+    return { category: 'like', active, signal: active ? 'yt:liked' : 'yt:like' };
+  }
+
+  if (/\bsave to playlist\b|\bsave video\b|\bremove from\b/.test(ariaLabel)) {
+    const active = ariaPressed === 'true' || /\bremove\b|\bsaved\b/.test(ariaLabel);
+    return { category: 'bookmark', active, signal: active ? 'yt:saved' : 'yt:save' };
+  }
+
+  if (
+    /\bsubscribe\b/.test(ariaLabel) ||
+    /\bunsubscribe\b/.test(ariaLabel) ||
+    text === 'subscribe' ||
+    text === 'subscribed' ||
+    text === 'unsubscribe'
+  ) {
+    const active =
+      ariaPressed === 'true' ||
+      text === 'subscribed' ||
+      text === 'unsubscribe' ||
+      /\bunsubscribe\b|\bcurrent state is subscribed\b/.test(ariaLabel);
+    return { category: 'follow', active, signal: active ? 'yt:subscribed' : 'yt:subscribe' };
+  }
+
+  return null;
+}
+
 export function resolveTransitionEventType(beforeState, afterState) {
   if (!beforeState || !afterState) return null;
   if (beforeState.category !== afterState.category) return null;
@@ -70,6 +200,9 @@ export function resolveTransitionEventType(beforeState, afterState) {
 
   if (afterState.category === 'like') {
     return afterState.active ? 'like' : 'unlike';
+  }
+  if (afterState.category === 'dislike') {
+    return afterState.active ? 'dislike' : 'undislike';
   }
   if (afterState.category === 'bookmark') {
     return afterState.active ? 'bookmark' : 'unbookmark';
@@ -82,8 +215,9 @@ export function resolveTransitionEventType(beforeState, afterState) {
 
 export function parseStatusUrl(href) {
   if (!href || typeof href !== 'string') return { postId: null, postUrl: null, handle: null };
-  const match = /https?:\/\/(?:x|twitter)\.com\/([A-Za-z0-9_]{1,30})\/status\/(\d+)/i.exec(href)
-    || /^\/([A-Za-z0-9_]{1,30})\/status\/(\d+)/i.exec(href);
+  const match =
+    /https?:\/\/(?:x|twitter)\.com\/([A-Za-z0-9_]{1,30})\/status\/(\d+)/i.exec(href) ||
+    /^\/([A-Za-z0-9_]{1,30})\/status\/(\d+)/i.exec(href);
   if (!match) return { postId: null, postUrl: null, handle: null };
   const handle = match[1];
   const postId = match[2];
@@ -92,6 +226,52 @@ export function parseStatusUrl(href) {
     handle: handle.toLowerCase() === 'i' ? null : handle,
     postUrl: `https://x.com/${handle}/status/${postId}`,
   };
+}
+
+export function parseBskyPostUrl(href) {
+  if (!href || typeof href !== 'string') return { postId: null, postUrl: null, handle: null };
+  const match =
+    /(?:https?:\/\/bsky\.app)?\/profile\/([^/]+)\/post\/([A-Za-z0-9]+)/i.exec(href);
+  if (!match) return { postId: null, postUrl: null, handle: null };
+  return {
+    handle: match[1],
+    postId: match[2],
+    postUrl: `https://bsky.app/profile/${match[1]}/post/${match[2]}`,
+  };
+}
+
+export function parseYouTubeUrl(href) {
+  if (!href || typeof href !== 'string') return { postId: null, postUrl: null };
+  try {
+    const url = new URL(href, 'https://www.youtube.com');
+    const v = url.searchParams.get('v');
+    if (v) {
+      const lc = url.searchParams.get('lc');
+      return {
+        postId: lc ? `${v}#${lc}` : v,
+        postUrl: lc
+          ? `https://www.youtube.com/watch?v=${v}&lc=${lc}`
+          : `https://www.youtube.com/watch?v=${v}`,
+      };
+    }
+    const shorts = /^\/shorts\/([A-Za-z0-9_-]+)/.exec(url.pathname);
+    if (shorts) {
+      return { postId: shorts[1], postUrl: `https://www.youtube.com/shorts/${shorts[1]}` };
+    }
+  } catch {
+    return { postId: null, postUrl: null };
+  }
+  return { postId: null, postUrl: null };
+}
+
+export function isSupportedPlatformUrl(url) {
+  if (typeof url !== 'string') return false;
+  return (
+    url.startsWith('https://x.com/') ||
+    url.startsWith('https://twitter.com/') ||
+    url.startsWith('https://bsky.app/') ||
+    url.startsWith('https://www.youtube.com/')
+  );
 }
 
 export function detectBrowserName(userAgent) {

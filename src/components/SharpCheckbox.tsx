@@ -19,7 +19,7 @@ export function SharpCheckbox({ checked, onChange, ariaLabel, id }: SharpCheckbo
         e.stopPropagation();
         onChange(!checked);
       }}
-      className={`w-3.5 h-3.5 shrink-0 border flex items-center justify-center transition-colors cursor-pointer ${
+      className={`w-3.5 h-3.5 shrink-0 border flex items-center justify-center cursor-pointer ${
         checked
           ? 'border-white bg-white text-black'
           : 'border-neutral-600 bg-black text-transparent hover:border-neutral-300'

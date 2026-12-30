@@ -11,23 +11,33 @@ use db::{import_archive_zip_file, Database};
 use directories::ProjectDirs;
 use models::{
     ActivityEvent, ActivityFilter, ActivityPage, ActivityStats, BridgeConfig, BridgeConfigPatch,
-    BrowserInfo, DatabaseInfo, ExtensionDiagnostics, ImportRun, SelectorDiagnostic,
+    BrowserInfo, DatabaseInfo, DesktopPrefs, DesktopPrefsPatch, ExtensionDiagnostics, ImportRun,
+    SelectorDiagnostic,
 };
 use serde::Serialize;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent};
+use tauri::{
+    image::Image,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    App, AppHandle, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent,
+};
 
 static IS_WINDOW_FOCUSED: AtomicBool = AtomicBool::new(true);
+static IS_QUITTING: AtomicBool = AtomicBool::new(false);
 
 struct AppState {
     db: Arc<Database>,
     bridge: Arc<BridgeState>,
     extension_dir: PathBuf,
+    prefs_path: PathBuf,
+    prefs: Arc<Mutex<DesktopPrefs>>,
 }
 
 #[derive(Serialize)]
@@ -251,7 +261,13 @@ fn get_extension_diagnostics(state: State<'_, AppState>) -> Result<ExtensionDiag
             healthy: true,
         },
         SelectorDiagnostic {
-            signal: "Follow / Unfollow (state flip observer)".to_string(),
+            signal: "Follow / Subscribe (state flip observer)".to_string(),
+            matched_count: 0,
+            last_seen_at: None,
+            healthy: true,
+        },
+        SelectorDiagnostic {
+            signal: "YouTube Dislikes & Comments (video/comment observer)".to_string(),
             matched_count: 0,
             last_seen_at: None,
             healthy: true,
@@ -308,6 +324,28 @@ fn open_external_url(url: String) -> Result<(), String> {
 fn trim_memory(state: State<'_, AppState>) {
     state.db.shrink_memory();
     trim_windows_working_set(true);
+}
+
+#[tauri::command]
+fn get_desktop_prefs(state: State<'_, AppState>) -> DesktopPrefs {
+    state.prefs.lock().map(|p| p.clone()).unwrap_or_default()
+}
+
+#[tauri::command]
+fn update_desktop_prefs(
+    state: State<'_, AppState>,
+    patch: DesktopPrefsPatch,
+) -> Result<DesktopPrefs, String> {
+    let mut guard = state.prefs.lock().map_err(|_| "Prefs lock poisoned".to_string())?;
+    if let Some(minimize) = patch.minimize_to_tray {
+        guard.minimize_to_tray = minimize;
+    }
+    if let Some(startup) = patch.launch_on_startup {
+        sync_windows_startup_registry(startup)?;
+        guard.launch_on_startup = startup;
+    }
+    save_desktop_prefs(&state.prefs_path, &guard)?;
+    Ok(guard.clone())
 }
 
 fn serialize_csv(events: &[ActivityEvent]) -> String {
@@ -507,38 +545,315 @@ fn set_windows_active_performance() {
     }
 }
 
-fn main() {
-    let proj_dirs = ProjectDirs::from("com", "memor", "Memor")
-        .expect("Failed to resolve local application directory");
-    let data_dir = proj_dirs.data_local_dir().to_path_buf();
-    let extension_dir = data_dir.join("extension");
+fn load_desktop_prefs(path: &Path) -> DesktopPrefs {
+    if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(parsed) = serde_json::from_str::<DesktopPrefs>(&raw) {
+            return parsed;
+        }
+    }
+    DesktopPrefs::default()
+}
 
-    let db = Arc::new(Database::open(&data_dir).expect("Failed to open SQLite database"));
-    let bridge = Arc::new(
-        BridgeState::load_or_create(&data_dir, extension_dir.clone())
-            .expect("Failed to initialize bridge config"),
-    );
+fn save_desktop_prefs(path: &Path, prefs: &DesktopPrefs) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed creating prefs dir: {e}"))?;
+    }
+    let body = serde_json::to_string_pretty(prefs).map_err(|e| format!("Serialize prefs failed: {e}"))?;
+    fs::write(path, body).map_err(|e| format!("Failed writing desktop_prefs.json: {e}"))
+}
+
+fn sync_windows_startup_registry(enable: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::ptr;
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+            KEY_SET_VALUE, REG_SZ,
+        };
+
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+            .encode_utf16()
+            .collect();
+        let value_name: Vec<u16> = "Memor\0".encode_utf16().collect();
+        let mut h_key: HKEY = ptr::null_mut();
+
+        unsafe {
+            let open_status = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut h_key,
+            );
+            if open_status != ERROR_SUCCESS {
+                return Err(format!("Registry open failed (code {open_status})"));
+            }
+
+            let res = if enable {
+                let exe = std::env::current_exe().map_err(|e| {
+                    RegCloseKey(h_key);
+                    format!("Failed resolving Memor.exe path: {e}")
+                })?;
+                let cmd = format!("\"{}\" --minimized\0", exe.to_string_lossy());
+                let wide: Vec<u16> = cmd.encode_utf16().collect();
+                let bytes = std::slice::from_raw_parts(
+                    wide.as_ptr() as *const u8,
+                    wide.len() * std::mem::size_of::<u16>(),
+                );
+                let status = RegSetValueExW(
+                    h_key,
+                    value_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                );
+                if status == ERROR_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(format!("Failed writing Windows startup entry (code {status})"))
+                }
+            } else {
+                let status = RegDeleteValueW(h_key, value_name.as_ptr());
+                // ERROR_FILE_NOT_FOUND = 2 (already removed)
+                if status == ERROR_SUCCESS || status == 2 {
+                    Ok(())
+                } else {
+                    Err(format!("Failed removing Windows startup entry (code {status})"))
+                }
+            };
+
+            RegCloseKey(h_key);
+            return res;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enable;
+        Ok(())
+    }
+}
+
+fn resolve_data_dir() -> PathBuf {
+    if let Some(proj_dirs) = ProjectDirs::from("com", "memor", "Memor") {
+        return proj_dirs.data_local_dir().to_path_buf();
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return PathBuf::from(local).join("Memor");
+        }
+    }
+    std::env::temp_dir().join("Memor")
+}
+
+fn append_startup_log(log_dir: &Path, line: &str) {
+    let _ = fs::create_dir_all(log_dir);
+    let log_path = log_dir.join("memor.log");
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() > 128 * 1024 {
+            let _ = fs::write(&log_path, "");
+        }
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let ts = chrono::Utc::now().to_rfc3339();
+        let _ = writeln!(file, "[{ts}] {line}");
+    }
+}
+
+fn show_native_error_box(title: &str, message: &str) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, MB_ICONERROR, MB_OK,
+        };
+        let wide_msg: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                wide_msg.as_ptr(),
+                wide_title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("{title}: {message}");
+    }
+}
+
+fn report_fatal_error(log_dir: &Path, title: &str, detail: &str) -> ! {
+    append_startup_log(log_dir, &format!("FATAL: {detail}"));
+    let log_path = log_dir.join("memor.log");
+    let full = format!("{detail}\n\nLog file:\n{}", log_path.display());
+    show_native_error_box(title, &full);
+    std::process::exit(1);
+}
+
+fn install_panic_hook(log_dir: PathBuf) {
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = format!("Memor crashed unexpectedly:\n{info}");
+        append_startup_log(&log_dir, &format!("PANIC: {info}"));
+        let log_path = log_dir.join("memor.log");
+        let full = format!("{msg}\n\nLog file:\n{}", log_path.display());
+        show_native_error_box("Memor Startup Error", &full);
+    }));
+}
+
+fn load_tray_icon(app: &App) -> Option<Image<'_>> {
+    if let Some(icon) = app.default_window_icon() {
+        return Some(icon.clone());
+    }
+    if let Ok(img) = Image::from_bytes(include_bytes!("../icons/32x32.png")) {
+        return Some(img);
+    }
+    if let Ok(img) = Image::from_bytes(include_bytes!("../icons/icon.ico")) {
+        return Some(img);
+    }
+    None
+}
+
+fn init_system_tray(app: &App) -> Result<(), String> {
+    let icon = load_tray_icon(app).ok_or_else(|| "No valid tray icon found".to_string())?;
+    let open_item = MenuItem::with_id(app, "open", "Open Memor", true, None::<&str>)
+        .map_err(|e| format!("MenuItem(open) failed: {e}"))?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)
+        .map_err(|e| format!("MenuItem(quit) failed: {e}"))?;
+    let tray_menu = Menu::with_items(app, &[&open_item, &quit_item])
+        .map_err(|e| format!("Tray menu build failed: {e}"))?;
+
+    let tray = TrayIconBuilder::with_id("memor-tray")
+        .icon(icon)
+        .menu(&tray_menu)
+        .tooltip("Memor")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app_handle, event| match event.id.as_ref() {
+            "open" => show_and_focus_main_window(app_handle),
+            "quit" => {
+                IS_QUITTING.store(true, Ordering::SeqCst);
+                app_handle.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_and_focus_main_window(tray.app_handle());
+            }
+        })
+        .build(app)
+        .map_err(|e| format!("TrayIconBuilder failed: {e}"))?;
+
+    app.manage(tray);
+    Ok(())
+}
+
+fn show_and_focus_main_window(app: &AppHandle) {
+    IS_WINDOW_FOCUSED.store(true, Ordering::SeqCst);
+    set_windows_active_performance();
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn main() {
+    let data_dir = resolve_data_dir();
+    install_panic_hook(data_dir.clone());
+    append_startup_log(&data_dir, "Startup 1/6: resolving directories");
+
+    let extension_dir = data_dir.join("extension");
+    let prefs_path = data_dir.join("desktop_prefs.json");
+    let initial_prefs = load_desktop_prefs(&prefs_path);
+    if initial_prefs.launch_on_startup {
+        let _ = sync_windows_startup_registry(true);
+    }
+
+    append_startup_log(&data_dir, "Startup 2/6: opening SQLite database");
+    let db = match Database::open(&data_dir) {
+        Ok(db) => Arc::new(db),
+        Err(err) => report_fatal_error(&data_dir, "Memor Database Error", &err),
+    };
+
+    append_startup_log(&data_dir, "Startup 3/6: initializing bridge config");
+    let bridge = match BridgeState::load_or_create(&data_dir, extension_dir.clone()) {
+        Ok(b) => Arc::new(b),
+        Err(err) => report_fatal_error(&data_dir, "Memor Bridge Error", &err),
+    };
     let _ = stage_extension_files(&extension_dir);
     bridge.sync_staged_extension_defaults();
+
+    let prefs = Arc::new(Mutex::new(initial_prefs));
+    let launch_minimized = std::env::args().any(|arg| arg == "--minimized");
 
     let db_for_bridge = Arc::clone(&db);
     let bridge_for_server = Arc::clone(&bridge);
     let db_for_events = Arc::clone(&db);
+    let prefs_for_events = Arc::clone(&prefs);
+    let db_for_setup = Arc::clone(&db);
+    let log_dir_for_setup = data_dir.clone();
+    let log_dir_for_run = data_dir.clone();
 
-    tauri::Builder::default()
+    append_startup_log(&data_dir, "Startup 4/6: building Tauri runtime");
+    let run_result = tauri::Builder::default()
         .manage(AppState {
             db,
             bridge,
             extension_dir,
+            prefs_path,
+            prefs,
         })
         .setup(move |app| {
+            append_startup_log(&log_dir_for_setup, "Startup 5/6: initializing tray and main window");
+            if let Err(err) = init_system_tray(app) {
+                append_startup_log(&log_dir_for_setup, &format!("WARN: Tray init skipped: {err}"));
+            }
+
             if let Some(window) = app.get_webview_window("main") {
                 fit_window_to_work_area(&window);
+                if launch_minimized {
+                    IS_WINDOW_FOCUSED.store(false, Ordering::SeqCst);
+                    let _ = window.hide();
+                    db_for_setup.shrink_memory();
+                    trim_windows_working_set(true);
+                } else {
+                    IS_WINDOW_FOCUSED.store(true, Ordering::SeqCst);
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            } else {
+                append_startup_log(&log_dir_for_setup, "WARN: main webview window missing during setup");
             }
-            let _ = bridge_for_server.start_listener_if_enabled(db_for_bridge, app.handle().clone());
+            if let Err(err) =
+                bridge_for_server.start_listener_if_enabled(db_for_bridge, app.handle().clone())
+            {
+                append_startup_log(&log_dir_for_setup, &format!("WARN: Bridge listener: {err}"));
+            }
+            append_startup_log(&log_dir_for_setup, "Startup 6/6: setup complete");
             Ok(())
         })
         .on_window_event(move |window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                let keep_in_tray = !IS_QUITTING.load(Ordering::SeqCst)
+                    && prefs_for_events
+                        .lock()
+                        .map(|p| p.minimize_to_tray)
+                        .unwrap_or(true);
+                if keep_in_tray {
+                    api.prevent_close();
+                    IS_WINDOW_FOCUSED.store(false, Ordering::SeqCst);
+                    let _ = window.hide();
+                    db_for_events.shrink_memory();
+                    trim_windows_working_set(true);
+                }
+            }
             WindowEvent::Focused(false) => {
                 IS_WINDOW_FOCUSED.store(false, Ordering::SeqCst);
                 db_for_events.shrink_memory();
@@ -585,7 +900,16 @@ fn main() {
             get_extension_diagnostics,
             open_external_url,
             trim_memory,
+            get_desktop_prefs,
+            update_desktop_prefs,
         ])
-        .run(tauri::generate_context!())
-        .expect("Error while running Memor");
+        .run(tauri::generate_context!());
+
+    if let Err(err) = run_result {
+        report_fatal_error(
+            &log_dir_for_run,
+            "Memor Runtime Error",
+            &format!("Error while running Memor: {err}"),
+        );
+    }
 }

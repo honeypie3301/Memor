@@ -4,6 +4,7 @@ import {
   webGetBridgeConfig,
   webGetBrowsers,
   webGetDatabaseInfo,
+  webGetDesktopPrefs,
   webGetExtensionDiagnostics,
   webGetImportRuns,
   webGetStats,
@@ -14,6 +15,7 @@ import {
   webResetPreviewData,
   webRestoreFromJsonBackup,
   webUpdateBridgeConfig,
+  webUpdateDesktopPrefs,
 } from './lib/webDatabase';
 import type {
   ActivityFilter,
@@ -22,6 +24,7 @@ import type {
   BridgeConfig,
   BrowserInfo,
   DatabaseInfo,
+  DesktopPrefs,
   ExtensionDiagnostics,
   ImportProgress,
   ImportRun,
@@ -263,6 +266,20 @@ export const desktopBridge = {
       return tauriInvoke<ExtensionDiagnostics>('get_extension_diagnostics');
     }
     return webGetExtensionDiagnostics();
+  },
+
+  async getDesktopPrefs(): Promise<DesktopPrefs> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<DesktopPrefs>('get_desktop_prefs');
+    }
+    return webGetDesktopPrefs();
+  },
+
+  async updateDesktopPrefs(partial: Partial<DesktopPrefs>): Promise<DesktopPrefs> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<DesktopPrefs>('update_desktop_prefs', { patch: partial });
+    }
+    return webUpdateDesktopPrefs(partial);
   },
 
   async resetWebPreview(clearOnly = false): Promise<void> {

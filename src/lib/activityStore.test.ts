@@ -4,6 +4,8 @@ import {
   computeActivityStats,
   deduplicateActivities,
   filterAndPaginateActivities,
+  getActivityDisplayText,
+  parseRawMeta,
   serializeActivitiesToCsv,
 } from './activityStore';
 import type { ActivityEvent } from '../types/activity';
@@ -126,4 +128,150 @@ test('computeActivityStats and serializeActivitiesToCsv produce accurate summari
   const csv = serializeActivitiesToCsv(sampleEvents);
   assert.equal(csv.split('\n').length, 4);
   assert.equal(csv.includes('ev_1,like,live_extension'), true);
+});
+
+test('tokenized multi-word search, parseRawMeta, and duplicate metadata enrichment work cleanly', () => {
+  const tokenized = filterAndPaginateActivities(sampleEvents, {
+    search: 'alice sqlite',
+    eventType: 'all',
+    sourceOrigin: 'all',
+    username: '',
+    dateFrom: '',
+    dateTo: '',
+    sortOrder: 'newest',
+    page: 1,
+    pageSize: 25,
+  });
+  assert.equal(tokenized.totalCount, 1);
+  assert.equal(tokenized.items[0].id, 'ev_1');
+
+  const meta = parseRawMeta(
+    JSON.stringify({ hasMedia: true, quotedPostUrl: 'https://x.com/rustlang/status/123' })
+  );
+  assert.equal(meta.hasMedia, true);
+  assert.equal(meta.quotedPostUrl, 'https://x.com/rustlang/status/123');
+  assert.deepEqual(parseRawMeta('not-json'), { hasMedia: false, quotedPostUrl: null });
+
+  const sparseExisting: ActivityEvent[] = [
+    {
+      ...sampleEvents[0],
+      postText: null,
+      rawMeta: null,
+    },
+  ];
+  const enrichedRes = deduplicateActivities(sparseExisting, [
+    {
+      ...sampleEvents[0],
+      postText: 'Enriched from re-import',
+      rawMeta: JSON.stringify({ hasMedia: true }),
+    },
+  ]);
+  assert.equal(enrichedRes.inserted.length, 0);
+  assert.equal(enrichedRes.duplicateCount, 1);
+  assert.equal(enrichedRes.enriched.length, 1);
+  assert.equal(enrichedRes.enriched[0].postText, 'Enriched from re-import');
+  assert.equal(parseRawMeta(enrichedRes.enriched[0].rawMeta).hasMedia, true);
+});
+
+test('computeActivityStats counts YouTube dislikes, undislikes, and comments', () => {
+  const ytEvents: ActivityEvent[] = [
+    ...sampleEvents,
+    {
+      ...sampleEvents[0],
+      id: 'yt_1',
+      platform: 'youtube',
+      eventType: 'dislike',
+      dedupeKey: 'yt:dislike:abc',
+    },
+    {
+      ...sampleEvents[0],
+      id: 'yt_2',
+      platform: 'youtube',
+      eventType: 'undislike',
+      dedupeKey: 'yt:undislike:abc',
+    },
+    {
+      ...sampleEvents[0],
+      id: 'yt_3',
+      platform: 'youtube',
+      eventType: 'comment',
+      postText: 'Great breakdown!',
+      dedupeKey: 'yt:comment:abc:1',
+    },
+  ];
+  const stats = computeActivityStats(ytEvents);
+  assert.equal(stats.totalDislikes, 1);
+  assert.equal(stats.totalUndislikes, 1);
+  assert.equal(stats.totalComments, 1);
+  assert.equal(stats.totalRecords, 6);
+});
+
+test('getActivityDisplayText falls back cleanly through metadata and identifiers', () => {
+  assert.equal(
+    getActivityDisplayText({ ...sampleEvents[0], postText: '  Hello world  ' }),
+    'Hello world'
+  );
+  assert.equal(
+    getActivityDisplayText({
+      ...sampleEvents[0],
+      postText: '   ',
+      rawMeta: JSON.stringify({ videoTitle: 'Rust Async Explained' }),
+    }),
+    'Rust Async Explained'
+  );
+  assert.equal(
+    getActivityDisplayText({
+      ...sampleEvents[0],
+      postText: '',
+      rawMeta: null,
+      targetDisplayName: 'Veritasium',
+      targetUsername: 'veritasium',
+    }),
+    'Veritasium (@veritasium)'
+  );
+  assert.equal(
+    getActivityDisplayText({
+      ...sampleEvents[0],
+      postText: null,
+      rawMeta: null,
+      targetDisplayName: null,
+      targetUsername: 'veritasium',
+    }),
+    '@veritasium'
+  );
+  assert.equal(
+    getActivityDisplayText({
+      ...sampleEvents[0],
+      postText: null,
+      rawMeta: null,
+      targetDisplayName: null,
+      targetUsername: null,
+      targetUrl: 'https://youtube.com/@veritasium',
+    }),
+    'https://youtube.com/@veritasium'
+  );
+  assert.equal(
+    getActivityDisplayText({
+      ...sampleEvents[0],
+      postText: null,
+      rawMeta: null,
+      targetDisplayName: null,
+      targetUsername: null,
+      targetUrl: null,
+      postUrl: 'https://x.com/alice/status/100',
+    }),
+    'https://x.com/alice/status/100'
+  );
+  assert.equal(
+    getActivityDisplayText({
+      ...sampleEvents[0],
+      postText: null,
+      rawMeta: null,
+      targetDisplayName: null,
+      targetUsername: null,
+      targetUrl: null,
+      postUrl: null,
+    }),
+    'No post text captured.'
+  );
 });

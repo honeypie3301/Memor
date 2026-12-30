@@ -55,7 +55,7 @@ export function LandingPage({ onOpenApp, onOpenContextMenu }: LandingPageProps) 
       </main>
 
       <p className="absolute bottom-6 inset-x-6 z-10 text-center text-xs tracking-wide text-neutral-500">
-        Local-first social activity archiver · Likes, bookmarks, and follows · Windows SQLite + Memor Sight extension
+        Local-first social activity archiver · X, Bluesky &amp; YouTube · Windows SQLite + Memor Sight
       </p>
     </div>
   );

@@ -70,6 +70,53 @@ export function buildArchiveDedupeKey(
   return `archive:${eventType}:raw:${fallbackId}`;
 }
 
+function extractArchiveRawMeta(
+  obj: Record<string, unknown>,
+  expandedUrl: string | null
+): string | null {
+  let hasMedia = Boolean(
+    expandedUrl && (expandedUrl.includes('/photo/') || expandedUrl.includes('/video/'))
+  );
+  let quotedPostUrl: string | null = null;
+
+  const ext =
+    (obj.extendedEntities && typeof obj.extendedEntities === 'object'
+      ? (obj.extendedEntities as Record<string, unknown>)
+      : null) ||
+    (obj.entities && typeof obj.entities === 'object'
+      ? (obj.entities as Record<string, unknown>)
+      : null);
+
+  if (ext) {
+    if (Array.isArray(ext.media) && ext.media.length > 0) {
+      hasMedia = true;
+    }
+    if (Array.isArray(ext.urls)) {
+      for (const entry of ext.urls) {
+        if (entry && typeof entry === 'object') {
+          const rec = entry as Record<string, unknown>;
+          const candidate =
+            typeof rec.expanded_url === 'string'
+              ? rec.expanded_url
+              : typeof rec.expandedUrl === 'string'
+                ? rec.expandedUrl
+                : null;
+          if (
+            candidate &&
+            /^https?:\/\/(x|twitter)\.com\/[^/]+\/status\/\d+/i.test(candidate)
+          ) {
+            quotedPostUrl = candidate;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  if (!hasMedia && !quotedPostUrl) return null;
+  return JSON.stringify({ platform: 'x', hasMedia, quotedPostUrl });
+}
+
 export function parseLikesEntries(
   payload: unknown,
   capturedAt: string
@@ -118,7 +165,7 @@ export function parseLikesEntries(
       capturedAt,
       sourceBrowser: 'x_archive',
       dedupeKey: buildArchiveDedupeKey('like', rawTweetId, null, String(events.length)),
-      rawMeta: null,
+      rawMeta: extractArchiveRawMeta(like, expandedUrl),
     });
   }
 
@@ -276,7 +323,7 @@ export function parseBookmarkEntries(
       capturedAt,
       sourceBrowser: 'x_archive',
       dedupeKey: buildArchiveDedupeKey('bookmark', rawTweetId, null, String(events.length)),
-      rawMeta: null,
+      rawMeta: extractArchiveRawMeta(bm, expandedUrl),
     });
   }
 

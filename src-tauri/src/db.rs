@@ -8,35 +8,44 @@ use serde_json::Value as JsonValue;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use zip::ZipArchive;
 
 pub struct Database {
     pub path: PathBuf,
     conn: Mutex<Connection>,
+    fts_ready: AtomicBool,
 }
 
 impl Database {
     pub fn open(app_dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(app_dir).map_err(|e| format!("Failed to create data dir: {e}"))?;
         let db_path = app_dir.join("activity.db");
-        let conn = Connection::open(&db_path).map_err(|e| format!("SQLite open failed: {e}"))?;
+        let mut conn = Connection::open(&db_path).map_err(|e| format!("SQLite open failed: {e}"))?;
+        let _ = conn.busy_timeout(Duration::from_millis(5000));
 
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -1024;",
-        )
-        .map_err(|e| format!("Failed to configure SQLite pragmas: {e}"))?;
+        let _ = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))
+            .map_err(|e| format!("Failed setting journal_mode=WAL: {e}"))?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(|e| format!("Failed setting synchronous=NORMAL: {e}"))?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| format!("Failed setting foreign_keys=ON: {e}"))?;
+        conn.pragma_update(None, "temp_store", "MEMORY")
+            .map_err(|e| format!("Failed setting temp_store=MEMORY: {e}"))?;
+        conn.pragma_update(None, "cache_size", -1024i64)
+            .map_err(|e| format!("Failed setting cache_size=-1024: {e}"))?;
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS activities (
                 id TEXT PRIMARY KEY,
                 platform TEXT NOT NULL DEFAULT 'x',
-                event_type TEXT NOT NULL CHECK(event_type IN ('like','unlike','bookmark','unbookmark','follow','unfollow')),
+                event_type TEXT NOT NULL CHECK(event_type IN ('like','unlike','dislike','undislike','bookmark','unbookmark','follow','unfollow','comment')),
                 source_origin TEXT NOT NULL CHECK(source_origin IN ('live_extension','archive_import')),
                 account_username TEXT,
                 account_display_name TEXT,
@@ -96,21 +105,28 @@ impl Database {
             )
             .map_err(|e| format!("Failed migrating platform column: {e}"))?;
         }
+
+        migrate_activities_check_constraint(&mut conn)?;
+
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_activities_platform ON activities(platform)",
             [],
         )
         .map_err(|e| format!("Failed creating platform index: {e}"))?;
 
+        let fts_ready = init_or_repair_fts(&conn);
+
         Ok(Self {
             path: db_path,
             conn: Mutex::new(conn),
+            fts_ready: AtomicBool::new(fts_ready),
         })
     }
 
     pub fn shrink_memory(&self) {
         if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute_batch("PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);");
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
         }
     }
 
@@ -137,6 +153,18 @@ impl Database {
                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 )
                 .map_err(|e| format!("Prepare failed: {e}"))?;
+
+            let mut enrich_stmt = tx
+                .prepare_cached(
+                    "UPDATE activities
+                     SET post_text = COALESCE(NULLIF(post_text, ''), ?1),
+                         post_author_handle = COALESCE(NULLIF(post_author_handle, ''), ?2),
+                         account_username = COALESCE(NULLIF(account_username, ''), ?3),
+                         raw_meta = COALESCE(raw_meta, ?4)
+                     WHERE dedupe_key = ?5
+                       AND (post_text IS NULL OR post_text = '' OR post_author_handle IS NULL OR post_author_handle = '' OR account_username IS NULL OR account_username = '' OR raw_meta IS NULL)",
+                )
+                .map_err(|e| format!("Enrich prepare failed: {e}"))?;
 
             for ev in events {
                 if !is_valid_event_type(&ev.event_type) || !is_valid_origin(&ev.source_origin) {
@@ -170,6 +198,19 @@ impl Database {
                 if changed > 0 {
                     ack_ids.push(ev.id.clone());
                 } else {
+                    if ev.post_text.is_some()
+                        || ev.post_author_handle.is_some()
+                        || ev.account_username.is_some()
+                        || ev.raw_meta.is_some()
+                    {
+                        let _ = enrich_stmt.execute(params![
+                            ev.post_text,
+                            ev.post_author_handle,
+                            ev.account_username,
+                            ev.raw_meta,
+                            ev.dedupe_key,
+                        ]);
+                    }
                     duplicate_ids.push(ev.id.clone());
                 }
             }
@@ -258,10 +299,13 @@ impl Database {
                 "SELECT
                     COALESCE(SUM(CASE WHEN event_type = 'like' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN event_type = 'unlike' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN event_type = 'dislike' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN event_type = 'undislike' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN event_type = 'bookmark' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN event_type = 'unbookmark' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN event_type = 'follow' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN event_type = 'unfollow' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN event_type = 'comment' THEN 1 ELSE 0 END), 0),
                     COUNT(*),
                     COALESCE(SUM(CASE WHEN source_origin = 'archive_import' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN source_origin = 'live_extension' THEN 1 ELSE 0 END), 0)
@@ -271,13 +315,16 @@ impl Database {
                     Ok(ActivityStats {
                         total_likes: row.get(0)?,
                         total_unlikes: row.get(1)?,
-                        total_bookmarks: row.get(2)?,
-                        total_unbookmarks: row.get(3)?,
-                        total_follows: row.get(4)?,
-                        total_unfollows: row.get(5)?,
-                        total_records: row.get(6)?,
-                        archive_records: row.get(7)?,
-                        live_records: row.get(8)?,
+                        total_dislikes: row.get(2)?,
+                        total_undislikes: row.get(3)?,
+                        total_bookmarks: row.get(4)?,
+                        total_unbookmarks: row.get(5)?,
+                        total_follows: row.get(6)?,
+                        total_unfollows: row.get(7)?,
+                        total_comments: row.get(8)?,
+                        total_records: row.get(9)?,
+                        archive_records: row.get(10)?,
+                        live_records: row.get(11)?,
                         pending_sync_count: 0,
                         last_sync_at: None,
                         last_browser: None,
@@ -301,7 +348,8 @@ impl Database {
 
     pub fn query_activities(&self, filter: &ActivityFilter) -> Result<ActivityPage, String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let (where_sql, values) = build_filter_clause(filter);
+        let use_fts = self.fts_ready.load(Ordering::Relaxed);
+        let (where_sql, values) = build_filter_clause(filter, use_fts);
 
         let count_sql = format!("SELECT COUNT(*) FROM activities {where_sql}");
         let total_count: i64 = conn
@@ -356,8 +404,9 @@ impl Database {
 
     pub fn export_all_matching(&self, filter: Option<&ActivityFilter>) -> Result<Vec<ActivityEvent>, String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let use_fts = self.fts_ready.load(Ordering::Relaxed);
         let (where_sql, values) = match filter {
-            Some(f) => build_filter_clause(f),
+            Some(f) => build_filter_clause(f, use_fts),
             None => (String::new(), Vec::new()),
         };
         let sql = format!(
@@ -754,6 +803,7 @@ fn parse_archive_item(
             let author_handle = expanded_url.as_deref().and_then(extract_handle_from_url);
             let full_text = obj.get("fullText").and_then(|v| v.as_str()).map(str::to_string);
             let key_part = tweet_id.clone().unwrap_or_else(|| idx.to_string());
+            let raw_meta = extract_archive_meta(obj, expanded_url.as_deref());
 
             Some(ActivityEvent {
                 id: format!("arch_like_{key_part}"),
@@ -774,7 +824,7 @@ fn parse_archive_item(
                 captured_at: captured_at.to_string(),
                 source_browser: Some("x_archive".to_string()),
                 dedupe_key: format!("archive:like:post:{key_part}"),
-                raw_meta: None,
+                raw_meta,
             })
         }
         "following" => {
@@ -850,6 +900,7 @@ fn parse_archive_item(
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
             let key_part = tweet_id.clone().unwrap_or_else(|| idx.to_string());
+            let raw_meta = extract_archive_meta(obj, expanded_url.as_deref());
 
             Some(ActivityEvent {
                 id: format!("arch_bm_{key_part}"),
@@ -870,7 +921,7 @@ fn parse_archive_item(
                 captured_at: captured_at.to_string(),
                 source_browser: Some("x_archive".to_string()),
                 dedupe_key: format!("archive:bookmark:post:{key_part}"),
-                raw_meta: None,
+                raw_meta,
             })
         }
         _ => None,
@@ -907,7 +958,7 @@ fn extract_handle_from_url(url: &str) -> Option<String> {
     }
 }
 
-fn build_filter_clause(filter: &ActivityFilter) -> (String, Vec<Value>) {
+fn build_filter_clause(filter: &ActivityFilter, use_fts: bool) -> (String, Vec<Value>) {
     let mut clauses = Vec::new();
     let mut values = Vec::new();
 
@@ -944,13 +995,21 @@ fn build_filter_clause(filter: &ActivityFilter) -> (String, Vec<Value>) {
     }
     let q = filter.search.trim().to_ascii_lowercase();
     if !q.is_empty() {
-        let pat = format!("%{q}%");
-        clauses.push(
-            "(LOWER(COALESCE(post_text,'')) LIKE ? OR LOWER(COALESCE(post_author_handle,'')) LIKE ? OR LOWER(COALESCE(target_username,'')) LIKE ? OR LOWER(COALESCE(post_id,'')) LIKE ? OR LOWER(event_type) LIKE ? OR LOWER(COALESCE(platform,'x')) LIKE ?)"
-                .to_string(),
-        );
-        for _ in 0..6 {
-            values.push(Value::Text(pat.clone()));
+        if let Some(fts_query) = use_fts.then(|| build_fts_match_query(&q)).flatten() {
+            clauses.push(
+                "activities.rowid IN (SELECT rowid FROM activities_fts WHERE activities_fts MATCH ?)"
+                    .to_string(),
+            );
+            values.push(Value::Text(fts_query));
+        } else {
+            let pat = format!("%{q}%");
+            clauses.push(
+                "(LOWER(COALESCE(post_text,'')) LIKE ? OR LOWER(COALESCE(post_author_handle,'')) LIKE ? OR LOWER(COALESCE(target_username,'')) LIKE ? OR LOWER(COALESCE(post_id,'')) LIKE ? OR LOWER(event_type) LIKE ? OR LOWER(COALESCE(platform,'x')) LIKE ?)"
+                    .to_string(),
+            );
+            for _ in 0..6 {
+                values.push(Value::Text(pat.clone()));
+            }
         }
     }
 
@@ -959,6 +1018,163 @@ fn build_filter_clause(filter: &ActivityFilter) -> (String, Vec<Value>) {
     } else {
         (format!("WHERE {}", clauses.join(" AND ")), values)
     }
+}
+
+const FTS_SCHEMA_SQL: &str = "
+    CREATE VIRTUAL TABLE IF NOT EXISTS activities_fts USING fts5(
+        post_text,
+        post_author_handle,
+        post_author_name,
+        target_username,
+        target_display_name,
+        account_username,
+        post_id,
+        platform,
+        event_type,
+        content='activities',
+        content_rowid='rowid'
+    );
+    CREATE TRIGGER IF NOT EXISTS activities_ai AFTER INSERT ON activities BEGIN
+        INSERT INTO activities_fts(
+            rowid, post_text, post_author_handle, post_author_name,
+            target_username, target_display_name, account_username,
+            post_id, platform, event_type
+        ) VALUES (
+            new.rowid, new.post_text, new.post_author_handle, new.post_author_name,
+            new.target_username, new.target_display_name, new.account_username,
+            new.post_id, new.platform, new.event_type
+        );
+    END;
+    CREATE TRIGGER IF NOT EXISTS activities_ad AFTER DELETE ON activities BEGIN
+        INSERT INTO activities_fts(
+            activities_fts, rowid, post_text, post_author_handle, post_author_name,
+            target_username, target_display_name, account_username,
+            post_id, platform, event_type
+        ) VALUES (
+            'delete', old.rowid, old.post_text, old.post_author_handle, old.post_author_name,
+            old.target_username, old.target_display_name, old.account_username,
+            old.post_id, old.platform, old.event_type
+        );
+    END;
+    CREATE TRIGGER IF NOT EXISTS activities_au AFTER UPDATE ON activities BEGIN
+        INSERT INTO activities_fts(
+            activities_fts, rowid, post_text, post_author_handle, post_author_name,
+            target_username, target_display_name, account_username,
+            post_id, platform, event_type
+        ) VALUES (
+            'delete', old.rowid, old.post_text, old.post_author_handle, old.post_author_name,
+            old.target_username, old.target_display_name, old.account_username,
+            old.post_id, old.platform, old.event_type
+        );
+        INSERT INTO activities_fts(
+            rowid, post_text, post_author_handle, post_author_name,
+            target_username, target_display_name, account_username,
+            post_id, platform, event_type
+        ) VALUES (
+            new.rowid, new.post_text, new.post_author_handle, new.post_author_name,
+            new.target_username, new.target_display_name, new.account_username,
+            new.post_id, new.platform, new.event_type
+        );
+    END;
+";
+
+fn init_or_repair_fts(conn: &Connection) -> bool {
+    if conn.execute_batch(FTS_SCHEMA_SQL).is_ok() {
+        let schema_ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if schema_ver >= 2 {
+            return true;
+        }
+        if conn
+            .execute_batch("INSERT INTO activities_fts(activities_fts) VALUES('rebuild');")
+            .is_ok()
+        {
+            let _ = conn.pragma_update(None, "user_version", 2i64);
+            return true;
+        }
+    }
+
+    let _ = conn.execute_batch(
+        "DROP TRIGGER IF EXISTS activities_ai;
+         DROP TRIGGER IF EXISTS activities_ad;
+         DROP TRIGGER IF EXISTS activities_au;
+         DROP TABLE IF EXISTS activities_fts;",
+    );
+    if conn.execute_batch(FTS_SCHEMA_SQL).is_err() {
+        return false;
+    }
+    if conn
+        .execute_batch("INSERT INTO activities_fts(activities_fts) VALUES('rebuild');")
+        .is_ok()
+    {
+        let _ = conn.pragma_update(None, "user_version", 2i64);
+        true
+    } else {
+        false
+    }
+}
+
+fn build_fts_match_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .filter_map(|part| {
+            let cleaned: String = part
+                .trim_start_matches('@')
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(format!("\"{cleaned}\"*"))
+            }
+        })
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" "))
+    }
+}
+
+fn extract_archive_meta(obj: &JsonValue, expanded_url: Option<&str>) -> Option<String> {
+    let mut has_media = false;
+    let mut quoted_post_url: Option<String> = None;
+
+    if let Some(u) = expanded_url {
+        if u.contains("/photo/") || u.contains("/video/") {
+            has_media = true;
+        }
+    }
+    if let Some(ext) = obj.get("extendedEntities").or_else(|| obj.get("entities")) {
+        if ext.get("media").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()) {
+            has_media = true;
+        }
+        if let Some(urls) = ext.get("urls").and_then(|v| v.as_array()) {
+            for entry in urls {
+                if let Some(exp) = entry.get("expanded_url").or_else(|| entry.get("expandedUrl")).and_then(|v| v.as_str()) {
+                    if (exp.contains("x.com/") || exp.contains("twitter.com/")) && exp.contains("/status/") {
+                        quoted_post_url = Some(exp.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_media && quoted_post_url.is_none() {
+        return None;
+    }
+
+    Some(
+        serde_json::json!({
+            "platform": "x",
+            "hasMedia": has_media,
+            "quotedPostUrl": quoted_post_url,
+        })
+        .to_string(),
+    )
 }
 
 fn map_activity_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ActivityEvent> {
@@ -1012,8 +1228,93 @@ fn normalize_platform(raw: &str) -> String {
     }
 }
 
+fn migrate_activities_check_constraint(conn: &mut Connection) -> Result<(), String> {
+    let table_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'activities'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let Some(sql) = table_sql else {
+        return Ok(());
+    };
+    if sql.contains("'dislike'") && sql.contains("'undislike'") && sql.contains("'comment'") {
+        return Ok(());
+    }
+
+    let _ = conn.pragma_update(None, "foreign_keys", "OFF");
+    let mig_res = (|| -> Result<(), String> {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed starting activities migration tx: {e}"))?;
+        tx.execute_batch(
+            "DROP TRIGGER IF EXISTS activities_ai;
+             DROP TRIGGER IF EXISTS activities_ad;
+             DROP TRIGGER IF EXISTS activities_au;
+             DROP TABLE IF EXISTS activities_fts;
+             DROP TABLE IF EXISTS activities_migrating;
+             CREATE TABLE activities_migrating (
+                id TEXT PRIMARY KEY,
+                platform TEXT NOT NULL DEFAULT 'x',
+                event_type TEXT NOT NULL CHECK(event_type IN ('like','unlike','dislike','undislike','bookmark','unbookmark','follow','unfollow','comment')),
+                source_origin TEXT NOT NULL CHECK(source_origin IN ('live_extension','archive_import')),
+                account_username TEXT,
+                account_display_name TEXT,
+                post_id TEXT,
+                post_url TEXT,
+                post_text TEXT,
+                post_author_handle TEXT,
+                post_author_name TEXT,
+                target_username TEXT,
+                target_display_name TEXT,
+                target_url TEXT,
+                activity_at TEXT,
+                captured_at TEXT NOT NULL,
+                source_browser TEXT,
+                dedupe_key TEXT NOT NULL UNIQUE,
+                raw_meta TEXT
+            );
+            INSERT INTO activities_migrating (
+                id, platform, event_type, source_origin, account_username, account_display_name,
+                post_id, post_url, post_text, post_author_handle, post_author_name,
+                target_username, target_display_name, target_url,
+                activity_at, captured_at, source_browser, dedupe_key, raw_meta
+            )
+            SELECT
+                id, COALESCE(platform, 'x'), event_type, source_origin, account_username, account_display_name,
+                post_id, post_url, post_text, post_author_handle, post_author_name,
+                target_username, target_display_name, target_url,
+                activity_at, captured_at, source_browser, dedupe_key, raw_meta
+            FROM activities;
+            DROP TABLE activities;
+            ALTER TABLE activities_migrating RENAME TO activities;
+            CREATE INDEX IF NOT EXISTS idx_activities_sort_time
+                ON activities(COALESCE(activity_at, captured_at) DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_activities_type ON activities(event_type);
+            CREATE INDEX IF NOT EXISTS idx_activities_origin ON activities(source_origin);
+            CREATE INDEX IF NOT EXISTS idx_activities_post_id ON activities(post_id);
+            CREATE INDEX IF NOT EXISTS idx_activities_author ON activities(post_author_handle);
+            CREATE INDEX IF NOT EXISTS idx_activities_target ON activities(target_username);
+            CREATE INDEX IF NOT EXISTS idx_activities_account ON activities(account_username);
+            CREATE INDEX IF NOT EXISTS idx_activities_platform ON activities(platform);",
+        )
+        .map_err(|e| format!("Failed migrating activities schema: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed committing activities migration: {e}"))?;
+        Ok(())
+    })();
+    let _ = conn.pragma_update(None, "foreign_keys", "ON");
+    mig_res?;
+    let _ = conn.pragma_update(None, "user_version", 1i64);
+    Ok(())
+}
+
 fn is_valid_event_type(s: &str) -> bool {
-    matches!(s, "like" | "unlike" | "bookmark" | "unbookmark" | "follow" | "unfollow")
+    matches!(
+        s,
+        "like" | "unlike" | "dislike" | "undislike" | "bookmark" | "unbookmark" | "follow" | "unfollow" | "comment"
+    )
 }
 
 fn is_valid_origin(s: &str) -> bool {

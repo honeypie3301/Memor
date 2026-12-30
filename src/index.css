@@ -112,9 +112,12 @@ textarea:focus-visible {
 .cv-card {
   content-visibility: auto;
   contain-intrinsic-size: auto 120px;
+  contain: layout style paint;
 }
 
 .cv-row {
   content-visibility: auto;
   contain-intrinsic-size: auto 66px;
+  contain: layout style paint;
+  text-rendering: optimizeSpeed;
 }
