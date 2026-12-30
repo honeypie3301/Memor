@@ -1,0 +1,53 @@
+import type {
+  ActivityEvent,
+  PlatformId,
+  SocialPlatformDescriptor,
+} from '../../types/activity';
+import type { ParsedArchiveResult } from '../archiveParser';
+
+export interface PlatformArchiveParser {
+  canHandleEntry: (fileName: string) => boolean;
+  parseZipBytes?: (zipBytes: Uint8Array, capturedAt?: string) => ParsedArchiveResult;
+  parseFileEntry?: (
+    fileName: string,
+    content: string,
+    capturedAt?: string
+  ) => { events: ActivityEvent[]; skipped: number };
+}
+
+export interface RegisteredSocialPlatform extends SocialPlatformDescriptor {
+  archiveParser?: PlatformArchiveParser;
+}
+
+const platformRegistry = new Map<string, RegisteredSocialPlatform>();
+
+export function registerSocialPlatform(platform: RegisteredSocialPlatform): void {
+  platformRegistry.set(platform.id.toLowerCase(), platform);
+}
+
+export function getRegisteredPlatforms(): RegisteredSocialPlatform[] {
+  return Array.from(platformRegistry.values());
+}
+
+export function getSocialPlatform(id: PlatformId | undefined): RegisteredSocialPlatform | undefined {
+  if (!id) return platformRegistry.get('x');
+  return platformRegistry.get(id.toLowerCase());
+}
+
+export function getPlatformLabel(id: PlatformId | undefined): string {
+  const key = (id || 'x').toLowerCase();
+  const found = platformRegistry.get(key);
+  if (found) return found.label;
+  return key.toUpperCase();
+}
+
+export function collectPlatformOptions(events: ActivityEvent[]): Array<{ value: string; label: string }> {
+  const seen = new Set<string>(getRegisteredPlatforms().map((p) => p.id));
+  for (const ev of events) {
+    if (ev.platform) seen.add(ev.platform);
+  }
+  return [
+    { value: 'all', label: 'All Platforms' },
+    ...Array.from(seen).map((id) => ({ value: id, label: getPlatformLabel(id) })),
+  ];
+}

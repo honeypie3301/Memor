@@ -1,0 +1,6 @@
+{
+  "name": "Memor",
+  "description": "Local-first social activity archiver for likes, bookmarks, follows, and historical archives via Memor Sight.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

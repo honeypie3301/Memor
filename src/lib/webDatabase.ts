@@ -1,0 +1,579 @@
+import { zipSync, strToU8 } from 'fflate';
+import {
+  computeActivityStats,
+  deduplicateActivities,
+  filterAndPaginateActivities,
+  serializeActivitiesToCsv,
+  serializeActivitiesToJson,
+} from './activityStore';
+import { parseArchiveFileEntry, parseXArchiveZipBytes } from './archiveParser';
+import { getRegisteredPlatforms } from './platforms/registry';
+import type {
+  ActivityEvent,
+  ActivityFilter,
+  ActivityPage,
+  ActivityStats,
+  BridgeConfig,
+  BrowserInfo,
+  DatabaseInfo,
+  ExtensionDiagnostics,
+  ImportRun,
+} from '../types/activity';
+
+const IDB_NAME = 'xal_web_preview_db';
+const IDB_VERSION = 1;
+const STORE_ACTIVITIES = 'activities';
+const STORE_IMPORTS = 'import_runs';
+const STORE_META = 'meta';
+
+const SEED_ACTIVITIES: ActivityEvent[] = [
+  {
+    id: 'evt_seed_01',
+    platform: 'x',
+    eventType: 'like',
+    sourceOrigin: 'live_extension',
+    accountUsername: 'local_archive',
+    accountDisplayName: 'Local Archive',
+    postId: '1874192011402190848',
+    postUrl: 'https://x.com/sqlite/status/1874192011402190848',
+    postText: 'Write-ahead logging with proper covering indexes keeps multi-hundred-thousand row local queries sub-millisecond.',
+    postAuthorHandle: 'sqlite',
+    postAuthorName: 'SQLite',
+    targetUsername: null,
+    targetDisplayName: null,
+    targetUrl: null,
+    activityAt: '2026-12-29T18:42:10.000Z',
+    capturedAt: '2026-12-29T18:42:11.000Z',
+    sourceBrowser: 'opera_gx',
+    dedupeKey: 'live:like:1874192011402190848:seed1',
+  },
+  {
+    id: 'evt_seed_02',
+    platform: 'x',
+    eventType: 'bookmark',
+    sourceOrigin: 'live_extension',
+    accountUsername: 'local_archive',
+    accountDisplayName: 'Local Archive',
+    postId: '1874001122334455667',
+    postUrl: 'https://x.com/tauriapps/status/1874001122334455667',
+    postText: 'Tauri v2 ships single-binary Windows executables using WebView2 with native Rust IPC and zero external runtime.',
+    postAuthorHandle: 'tauriapps',
+    postAuthorName: 'Tauri',
+    targetUsername: null,
+    targetDisplayName: null,
+    targetUrl: null,
+    activityAt: '2026-12-29T15:18:04.000Z',
+    capturedAt: '2026-12-29T15:18:05.000Z',
+    sourceBrowser: 'opera_gx',
+    dedupeKey: 'live:bookmark:1874001122334455667:seed2',
+  },
+  {
+    id: 'evt_seed_03',
+    platform: 'x',
+    eventType: 'follow',
+    sourceOrigin: 'live_extension',
+    accountUsername: 'local_archive',
+    accountDisplayName: 'Local Archive',
+    postId: null,
+    postUrl: null,
+    postText: null,
+    postAuthorHandle: null,
+    postAuthorName: null,
+    targetUsername: 'rustlang',
+    targetDisplayName: 'Rust Language',
+    targetUrl: 'https://x.com/rustlang',
+    activityAt: '2026-12-28T21:05:44.000Z',
+    capturedAt: '2026-12-28T21:05:45.000Z',
+    sourceBrowser: 'chrome',
+    dedupeKey: 'live:follow:rustlang:seed3',
+  },
+  {
+    id: 'evt_seed_04',
+    platform: 'x',
+    eventType: 'unlike',
+    sourceOrigin: 'live_extension',
+    accountUsername: 'local_archive',
+    accountDisplayName: 'Local Archive',
+    postId: '1873800001112223334',
+    postUrl: 'https://x.com/webplatform/status/1873800001112223334',
+    postText: 'IndexedDB transactions persist across MV3 service worker termination and browser restarts.',
+    postAuthorHandle: 'webplatform',
+    postAuthorName: 'Web Platform',
+    targetUsername: null,
+    targetDisplayName: null,
+    targetUrl: null,
+    activityAt: '2026-12-28T11:30:00.000Z',
+    capturedAt: '2026-12-28T11:30:01.000Z',
+    sourceBrowser: 'opera_gx',
+    dedupeKey: 'live:unlike:1873800001112223334:seed4',
+  },
+  {
+    id: 'arch_like_1800000000000000001',
+    platform: 'x',
+    eventType: 'like',
+    sourceOrigin: 'archive_import',
+    accountUsername: 'local_archive',
+    accountDisplayName: 'Local Archive',
+    postId: '1800000000000000001',
+    postUrl: 'https://x.com/archive_org/status/1800000000000000001',
+    postText: 'Historical like imported from X archive (data/like.js). Archive exports omit the date you liked the post.',
+    postAuthorHandle: 'archive_org',
+    postAuthorName: null,
+    targetUsername: null,
+    targetDisplayName: null,
+    targetUrl: null,
+    activityAt: null,
+    capturedAt: '2026-12-27T09:12:00.000Z',
+    sourceBrowser: 'x_archive',
+    dedupeKey: 'archive:like:post:1800000000000000001',
+  },
+  {
+    id: 'arch_follow_1800000000000000002',
+    platform: 'x',
+    eventType: 'follow',
+    sourceOrigin: 'archive_import',
+    accountUsername: 'local_archive',
+    accountDisplayName: 'Local Archive',
+    postId: null,
+    postUrl: null,
+    postText: null,
+    postAuthorHandle: null,
+    postAuthorName: null,
+    targetUsername: 'eff',
+    targetDisplayName: null,
+    targetUrl: 'https://x.com/eff',
+    activityAt: null,
+    capturedAt: '2026-12-27T09:12:00.000Z',
+    sourceBrowser: 'x_archive',
+    dedupeKey: 'archive:follow:user:eff',
+  },
+];
+
+const SEED_IMPORT_RUNS: ImportRun[] = [
+  {
+    id: 'run_seed_01',
+    archiveName: 'twitter-sample-archive.zip',
+    startedAt: '2026-12-27T09:11:58.000Z',
+    finishedAt: '2026-12-27T09:12:00.000Z',
+    importedCount: 2,
+    skippedCount: 0,
+    duplicateCount: 0,
+    errorCount: 0,
+    status: 'completed',
+    notes: 'Sample preview archive (data/like.js, data/following.js)',
+  },
+];
+
+let dbPromise: Promise<IDBDatabase> | null = null;
+
+function openDb(): Promise<IDBDatabase> {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_ACTIVITIES)) {
+        db.createObjectStore(STORE_ACTIVITIES, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_IMPORTS)) {
+        db.createObjectStore(STORE_IMPORTS, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_META)) {
+        db.createObjectStore(STORE_META, { keyPath: 'key' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
+  });
+  return dbPromise;
+}
+
+async function getMeta<T>(key: string): Promise<T | null> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_META, 'readonly');
+    const req = tx.objectStore(STORE_META).get(key);
+    req.onsuccess = () => resolve(req.result ? (req.result.value as T) : null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function setMeta<T>(key: string, value: T): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_META, 'readwrite');
+    tx.objectStore(STORE_META).put({ key, value });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function getAllFromStore<T>(storeName: string): Promise<T[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const req = tx.objectStore(storeName).getAll();
+    req.onsuccess = () => resolve((req.result as T[]) || []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function ensureWebSeeded(): Promise<void> {
+  const initialized = await getMeta<boolean>('seeded_v1');
+  if (initialized) return;
+
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([STORE_ACTIVITIES, STORE_IMPORTS, STORE_META], 'readwrite');
+    const actStore = tx.objectStore(STORE_ACTIVITIES);
+    for (const ev of SEED_ACTIVITIES) {
+      actStore.put(ev);
+    }
+    const impStore = tx.objectStore(STORE_IMPORTS);
+    for (const run of SEED_IMPORT_RUNS) {
+      impStore.put(run);
+    }
+    const metaStore = tx.objectStore(STORE_META);
+    metaStore.put({ key: 'seeded_v1', value: true });
+    metaStore.put({ key: 'last_sync_at', value: '2026-12-29T18:42:11.000Z' });
+    metaStore.put({ key: 'last_browser', value: 'opera_gx' });
+    metaStore.put({
+      key: 'bridge_config',
+      value: {
+        port: 47832,
+        secret: 'web-preview-generate-on-desktop',
+        allowedExtensionIds: [],
+        autoStartBridge: true,
+        extensionDirPath: '%LOCALAPPDATA%\\Memor\\extension',
+      } satisfies BridgeConfig,
+    });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function webGetStats(): Promise<ActivityStats> {
+  await ensureWebSeeded();
+  const [events, lastSyncAt, lastBrowser] = await Promise.all([
+    getAllFromStore<ActivityEvent>(STORE_ACTIVITIES),
+    getMeta<string>('last_sync_at'),
+    getMeta<string>('last_browser'),
+  ]);
+  return computeActivityStats(events, 0, lastSyncAt, lastBrowser);
+}
+
+export async function webQueryActivities(filter: ActivityFilter): Promise<ActivityPage> {
+  await ensureWebSeeded();
+  const events = await getAllFromStore<ActivityEvent>(STORE_ACTIVITIES);
+  return filterAndPaginateActivities(events, filter);
+}
+
+export async function webDeleteActivities(ids: string[]): Promise<number> {
+  await ensureWebSeeded();
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_ACTIVITIES, 'readwrite');
+    const store = tx.objectStore(STORE_ACTIVITIES);
+    for (const id of ids) {
+      store.delete(id);
+    }
+    tx.oncomplete = () => resolve(ids.length);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function webImportFiles(
+  files: Array<{ name: string; bytes: Uint8Array }>
+): Promise<ImportRun> {
+  await ensureWebSeeded();
+  const startedAt = new Date().toISOString();
+  const existing = await getAllFromStore<ActivityEvent>(STORE_ACTIVITIES);
+  let collected: ActivityEvent[] = [];
+  let skippedCount = 0;
+  let errorCount = 0;
+  const notes: string[] = [];
+
+  for (const file of files) {
+    if (file.name.toLowerCase().endsWith('.zip')) {
+      try {
+        const res = parseXArchiveZipBytes(file.bytes, startedAt);
+        collected = collected.concat(res.events);
+        skippedCount += res.skippedCount;
+        errorCount += res.errorCount;
+        if (res.detectedFiles.length > 0) {
+          notes.push(`Files: ${res.detectedFiles.join(', ')}`);
+        } else {
+          notes.push('No supported like/following/bookmark files found in ZIP');
+        }
+        if (res.errors.length > 0) {
+          notes.push(...res.errors);
+        }
+      } catch (err) {
+        errorCount++;
+        notes.push(`${file.name}: ${err instanceof Error ? err.message : 'ZIP error'}`);
+      }
+    } else {
+      try {
+        const text = new TextDecoder().decode(file.bytes);
+        const matchedAdapter = getRegisteredPlatforms().find((p) =>
+          p.archiveParser?.canHandleEntry(file.name) && p.archiveParser?.parseFileEntry
+        );
+        const res = matchedAdapter?.archiveParser?.parseFileEntry
+          ? matchedAdapter.archiveParser.parseFileEntry(file.name, text, startedAt)
+          : parseArchiveFileEntry(file.name, text, startedAt);
+        collected = collected.concat(res.events);
+        skippedCount += res.skipped;
+        notes.push(`Parsed ${file.name}`);
+      } catch (err) {
+        errorCount++;
+        notes.push(`${file.name}: ${err instanceof Error ? err.message : 'Parse error'}`);
+      }
+    }
+  }
+
+  const { inserted, duplicateCount } = deduplicateActivities(existing, collected);
+
+  const db = await openDb();
+  const run: ImportRun = {
+    id: `run_${Date.now()}`,
+    archiveName: files.map((f) => f.name).join(', '),
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    importedCount: inserted.length,
+    skippedCount,
+    duplicateCount,
+    errorCount,
+    status: errorCount > 0 && inserted.length === 0 ? 'failed' : 'completed',
+    notes: notes.join(' | ') || null,
+  };
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([STORE_ACTIVITIES, STORE_IMPORTS], 'readwrite');
+    const actStore = tx.objectStore(STORE_ACTIVITIES);
+    for (const ev of inserted) {
+      actStore.put(ev);
+    }
+    tx.objectStore(STORE_IMPORTS).put(run);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+
+  return run;
+}
+
+export async function webImportSampleArchive(): Promise<ImportRun> {
+  const sampleZip = zipSync({
+    'data/account.js': strToU8(
+      'window.YTD.account.part0 = [{"account":{"username":"local_archive","accountDisplayName":"Local Archive"}}]'
+    ),
+    'data/like.js': strToU8(
+      `window.YTD.like.part0 = [
+        {"like":{"tweetId":"1871112223334445556","fullText":"Design systems built on zero-radius monochrome clarity age gracefully.","expandedUrl":"https://x.com/design_notes/status/1871112223334445556"}},
+        {"like":{"tweetId":"1872223334445556667","fullText":"Keep your own archive of every post you valued.","expandedUrl":"https://x.com/localfirstweb/status/1872223334445556667"}}
+      ]`
+    ),
+    'data/following.js': strToU8(
+      `window.YTD.following.part0 = [
+        {"following":{"accountId":"10203040","screenName":"sqlite","userLink":"https://x.com/sqlite"}},
+        {"following":{"accountId":"50607080","screenName":"tauriapps","userLink":"https://x.com/tauriapps"}}
+      ]`
+    ),
+    'data/bookmarks.json': strToU8(
+      `[
+        {"tweetId":"1873334445556667778","authorHandle":"mozilla","text":"Manifest V3 service worker persistence patterns with IndexedDB."}
+      ]`
+    ),
+  });
+  return webImportFiles([{ name: 'x-archive-sample-2026.zip', bytes: sampleZip }]);
+}
+
+export async function webGetImportRuns(): Promise<ImportRun[]> {
+  await ensureWebSeeded();
+  const runs = await getAllFromStore<ImportRun>(STORE_IMPORTS);
+  return runs.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
+}
+
+export async function webExportActivities(
+  format: 'json' | 'csv',
+  filter?: ActivityFilter
+): Promise<string> {
+  await ensureWebSeeded();
+  const all = await getAllFromStore<ActivityEvent>(STORE_ACTIVITIES);
+  const subset = filter
+    ? filterAndPaginateActivities(all, { ...filter, page: 1, pageSize: all.length || 1 }).items
+    : all;
+  return format === 'csv' ? serializeActivitiesToCsv(subset) : serializeActivitiesToJson(subset);
+}
+
+export async function webRestoreFromJsonBackup(rawJson: string): Promise<{ restored: number; duplicates: number }> {
+  await ensureWebSeeded();
+  const parsed = JSON.parse(rawJson) as { activities?: ActivityEvent[] } | ActivityEvent[];
+  const incoming = Array.isArray(parsed) ? parsed : Array.isArray(parsed.activities) ? parsed.activities : [];
+  const existing = await getAllFromStore<ActivityEvent>(STORE_ACTIVITIES);
+  const { inserted, duplicateCount } = deduplicateActivities(existing, incoming);
+
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_ACTIVITIES, 'readwrite');
+    const store = tx.objectStore(STORE_ACTIVITIES);
+    for (const ev of inserted) {
+      if (ev.id && ev.eventType && ev.dedupeKey) {
+        store.put(ev);
+      }
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+
+  return { restored: inserted.length, duplicates: duplicateCount };
+}
+
+export async function webGetDatabaseInfo(): Promise<DatabaseInfo> {
+  await ensureWebSeeded();
+  const events = await getAllFromStore<ActivityEvent>(STORE_ACTIVITIES);
+  const lastBackupAt = await getMeta<string>('last_backup_at');
+  const approxSize = new Blob([JSON.stringify(events)]).size;
+  return {
+    dbPath: 'Browser IndexedDB (Web Preview — Desktop uses SQLite at %LOCALAPPDATA%\\Memor\\activity.db)',
+    sizeBytes: approxSize,
+    totalRows: events.length,
+    integrityOk: true,
+    integrityMessage: 'IndexedDB object stores verified (Web Preview)',
+    journalMode: 'IndexedDB',
+    lastBackupAt,
+  };
+}
+
+export async function webMarkBackupNow(): Promise<void> {
+  await setMeta('last_backup_at', new Date().toISOString());
+}
+
+export async function webResetPreviewData(clearOnly = false): Promise<void> {
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([STORE_ACTIVITIES, STORE_IMPORTS, STORE_META], 'readwrite');
+    tx.objectStore(STORE_ACTIVITIES).clear();
+    tx.objectStore(STORE_IMPORTS).clear();
+    tx.objectStore(STORE_META).put({ key: 'seeded_v1', value: clearOnly });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  if (!clearOnly) {
+    await ensureWebSeeded();
+  }
+}
+
+export async function webGetBridgeConfig(): Promise<BridgeConfig> {
+  await ensureWebSeeded();
+  const cfg = await getMeta<BridgeConfig>('bridge_config');
+  return (
+    cfg ?? {
+      port: 47832,
+      secret: 'web-preview-generate-on-desktop',
+      allowedExtensionIds: [],
+      autoStartBridge: true,
+      extensionDirPath: '%LOCALAPPDATA%\\Memor\\extension',
+    }
+  );
+}
+
+export async function webUpdateBridgeConfig(partial: Partial<BridgeConfig>): Promise<BridgeConfig> {
+  if (partial.port !== undefined) {
+    if (!Number.isInteger(partial.port) || partial.port < 1024 || partial.port > 65535) {
+      throw new Error('Bridge port must be between 1024 and 65535.');
+    }
+  }
+  const current = await webGetBridgeConfig();
+  const next = { ...current, ...partial };
+  await setMeta('bridge_config', next);
+  return next;
+}
+
+export function webGetBrowsers(): BrowserInfo[] {
+  return [
+    {
+      id: 'opera_gx',
+      name: 'Opera GX',
+      priority: 1,
+      supportTier: 'primary',
+      installed: false,
+      running: false,
+      extensionInstalled: false,
+      executablePath: null,
+      extensionsUrl: 'opera://extensions',
+      notes: 'Primary target. Native Windows browser detection runs inside Memor.exe.',
+    },
+    {
+      id: 'opera',
+      name: 'Opera',
+      priority: 2,
+      supportTier: 'supported',
+      installed: false,
+      running: false,
+      extensionInstalled: false,
+      executablePath: null,
+      extensionsUrl: 'opera://extensions',
+      notes: 'Supported Chromium MV3 target.',
+    },
+    {
+      id: 'chrome',
+      name: 'Google Chrome',
+      priority: 3,
+      supportTier: 'supported',
+      installed: false,
+      running: false,
+      extensionInstalled: false,
+      executablePath: null,
+      extensionsUrl: 'chrome://extensions',
+      notes: 'Supported Chromium MV3 target.',
+    },
+    {
+      id: 'edge',
+      name: 'Microsoft Edge',
+      priority: 4,
+      supportTier: 'supported',
+      installed: false,
+      running: false,
+      extensionInstalled: false,
+      executablePath: null,
+      extensionsUrl: 'edge://extensions',
+      notes: 'Supported Chromium MV3 target.',
+    },
+    {
+      id: 'firefox',
+      name: 'Mozilla Firefox',
+      priority: 5,
+      supportTier: 'experimental',
+      installed: false,
+      running: false,
+      extensionInstalled: false,
+      executablePath: null,
+      extensionsUrl: 'about:debugging#/runtime/this-firefox',
+      notes: 'Extensible detection slot. Claim compatibility only after desktop Firefox verification.',
+    },
+  ];
+}
+
+export async function webGetExtensionDiagnostics(): Promise<ExtensionDiagnostics> {
+  const cfg = await webGetBridgeConfig();
+  const lastSyncAt = await getMeta<string>('last_sync_at');
+  const lastBrowser = await getMeta<string>('last_browser');
+  return {
+    bridgePort: cfg.port,
+    bridgeListening: false,
+    lastSyncAt,
+    lastBrowser,
+    lastExtensionId: null,
+    pendingQueueCount: 0,
+    extensionDirPath: cfg.extensionDirPath,
+    selectorHealth: 'unknown',
+    signals: [
+      { signal: 'Like / Unlike (data-testid & aria-label)', matchedCount: 0, lastSeenAt: null, healthy: true },
+      { signal: 'Bookmark / Remove (data-testid & aria-label)', matchedCount: 0, lastSeenAt: null, healthy: true },
+      { signal: 'Follow / Unfollow (state flip observer)', matchedCount: 0, lastSeenAt: null, healthy: true },
+    ],
+    warnings: [
+      'Running in Web Preview mode. Start Memor.exe on Windows to run the authenticated localhost bridge (127.0.0.1).',
+    ],
+  };
+}

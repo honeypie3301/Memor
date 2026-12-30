@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Memor Sight</title>
+    <style>
+      * {
+        box-sizing: border-box;
+        border-radius: 0px !important;
+      }
+      body {
+        margin: 0;
+        width: 340px;
+        background: #000000;
+        color: #ffffff;
+        font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+        font-size: 12px;
+      }
+      .wrap {
+        padding: 14px;
+        border: 1px solid #262626;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding-bottom: 10px;
+        border-bottom: 1px solid #262626;
+      }
+      .title {
+        font-family: "Times New Roman", Times, Georgia, serif;
+        font-size: 18px;
+        margin: 0;
+        font-weight: 400;
+      }
+      .mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+        margin: 12px 0;
+      }
+      .cell {
+        border: 1px solid #262626;
+        background: #0a0a0a;
+        padding: 8px;
+      }
+      .label {
+        color: #737373;
+        font-size: 10px;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+      }
+      .val {
+        margin-top: 4px;
+        color: #ffffff;
+        font-size: 12px;
+      }
+      .field {
+        margin-top: 10px;
+      }
+      label {
+        display: block;
+        color: #a3a3a3;
+        font-size: 11px;
+        margin-bottom: 4px;
+      }
+      input {
+        width: 100%;
+        height: 30px;
+        padding: 0 8px;
+        background: #000000;
+        border: 1px solid #262626;
+        color: #ffffff;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11px;
+      }
+      input:focus {
+        outline: none;
+        border-color: #737373;
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+        margin-top: 12px;
+      }
+      button {
+        flex: 1;
+        height: 32px;
+        border: 1px solid #262626;
+        background: #000000;
+        color: #e5e5e5;
+        font-size: 11px;
+        cursor: pointer;
+      }
+      button:hover {
+        border-color: #737373;
+        color: #ffffff;
+      }
+      button.primary {
+        border-color: #ffffff;
+        background: #ffffff;
+        color: #000000;
+        font-weight: 600;
+      }
+      button.primary:hover {
+        background: #e5e5e5;
+      }
+      .notice {
+        margin-top: 10px;
+        padding: 8px;
+        border: 1px solid #262626;
+        background: #0a0a0a;
+        color: #a3a3a3;
+        font-size: 11px;
+        word-break: break-word;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="header">
+        <h1 class="title">Memor Sight</h1>
+        <span id="browserTag" class="mono" style="color:#a3a3a3">—</span>
+      </div>
+
+      <div class="grid">
+        <div class="cell">
+          <div class="label">Bridge Status</div>
+          <div id="statusVal" class="val mono">Checking...</div>
+        </div>
+        <div class="cell">
+          <div class="label">Pending Queue</div>
+          <div id="pendingVal" class="val mono">0</div>
+        </div>
+        <div class="cell" style="grid-column: span 2;">
+          <div class="label">Last Sync</div>
+          <div id="lastSyncVal" class="val mono">Never</div>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="portInput">Local Bridge Port</label>
+        <input id="portInput" type="number" value="47832" spellcheck="false" />
+      </div>
+
+      <div class="field">
+        <label for="secretInput">Pairing Secret (from Memor)</label>
+        <input id="secretInput" type="password" placeholder="Paste pairing secret" spellcheck="false" />
+      </div>
+
+      <div class="row">
+        <button id="saveBtn" class="primary" type="button">Save &amp; Pair</button>
+        <button id="syncBtn" type="button">Sync Now</button>
+      </div>
+
+      <div id="noticeBox" class="notice mono">Extension ID: —</div>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>
