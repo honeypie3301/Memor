@@ -3,6 +3,9 @@
  * Designed to avoid single fragile selectors and verify real UI state transitions.
  */
 
+const SKIP_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'PATH', 'BUTTON']);
+const BLOCK_TEXT_TAGS = new Set(['P', 'DIV', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE']);
+
 export function extractReadableText(root) {
   if (!root) return '';
   const children = root.childNodes;
@@ -11,6 +14,10 @@ export function extractReadableText(root) {
   }
 
   let out = '';
+  const ensureSpace = () => {
+    if (out && !/\s$/.test(out)) out += ' ';
+  };
+
   const walk = (node) => {
     if (!node) return;
     if (node.nodeType === 3) {
@@ -19,30 +26,63 @@ export function extractReadableText(root) {
     }
     if (node.nodeType === 1) {
       const tag = (node.tagName || '').toUpperCase();
+      if (SKIP_TEXT_TAGS.has(tag)) return;
       if (tag === 'IMG') {
         const alt = typeof node.getAttribute === 'function' ? node.getAttribute('alt') : '';
         if (alt) out += alt;
         return;
       }
       if (tag === 'BR') {
-        out += ' ';
+        ensureSpace();
         return;
       }
+      const ariaHidden = typeof node.getAttribute === 'function' ? node.getAttribute('aria-hidden') : null;
+      if (ariaHidden === 'true') return;
+
+      const isBlock = BLOCK_TEXT_TAGS.has(tag);
+      if (isBlock) ensureSpace();
+
       const list = node.childNodes;
       if (list && list.length > 0) {
         for (let i = 0; i < list.length; i++) {
           walk(list[i]);
         }
-        return;
-      }
-      if (node.textContent) {
+      } else if (node.textContent) {
         out += node.textContent;
       }
+
+      if (isBlock) ensureSpace();
     }
   };
 
   walk(root);
-  return out.replace(/\s+/g, ' ').trim() || String(root.textContent || '').replace(/\s+/g, ' ').trim();
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+export function stripTranslationChrome(text) {
+  if (!text) return '';
+  return String(text)
+    .replace(
+      /^[\s∅⊘•·]*(?:auto[- ]translated|translated from [\p{L}\s()/-]{2,40})\s*(?:[•·|]\s*)?(?:show original|view original|see original|rate this translation|translated by grok)\s*/iu,
+      ''
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isChromeOnlyCaptionText(text) {
+  const t = String(text || '').trim();
+  if (!t) return true;
+  if (
+    /^(?:[\s∅⊘•·]*(?:translated from [\p{L}\s()/-]{2,40}|auto[- ]translated(?:\s+from\s+[\p{L}\s()/-]{2,40})?|translated by grok)(?:\s*(?:show original|view original|see original|rate this translation))?)$/iu.test(
+      t
+    )
+  ) {
+    return true;
+  }
+  return /^(?:show original|view original|see original|translate post|see translation|rate this translation|show more|show less|read more|replying to\b.*|edited|pinned|ad|promoted|\d+[smhd]|\d+:\d+(?:\s*(?:am|pm))?|@[\w.]{1,40}|[\d,.]+[kmb]?)$/iu.test(
+    t
+  );
 }
 
 export function classifyControlState(signals) {
@@ -226,6 +266,22 @@ export function parseStatusUrl(href) {
     handle: handle.toLowerCase() === 'i' ? null : handle,
     postUrl: `https://x.com/${handle}/status/${postId}`,
   };
+}
+
+export function parseXDocumentCaption(title, ogDescription) {
+  const meta = String(ogDescription || '').replace(/\s+/g, ' ').trim();
+  if (meta && !/^(log in|sign up|explore|home|x \(formerly twitter\)|see what’s happening)/i.test(meta)) {
+    return meta;
+  }
+  const raw = String(title || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return '';
+  const cleaned = raw.replace(/\s*\/\s*(?:X|Twitter)$/i, '').trim();
+  const quotedMatch = /(?:on X|on Twitter):\s*["“]([\s\S]+)["”]$/i.exec(cleaned);
+  if (quotedMatch && quotedMatch[1]) {
+    const inner = quotedMatch[1].replace(/\s+https?:\/\/t\.co\/\S+$/i, '').trim();
+    if (inner) return inner;
+  }
+  return '';
 }
 
 export function parseBskyPostUrl(href) {

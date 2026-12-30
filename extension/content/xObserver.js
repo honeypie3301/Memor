@@ -1,9 +1,24 @@
 (() => {
+  const OBSERVER_VERSION = '2026-12-30-c';
   const runtimeId = typeof chrome !== 'undefined' && chrome.runtime ? chrome.runtime.id || 'mock' : 'none';
-  if (window.__memorSightRuntimeId === runtimeId) {
+  const guardKey = `${runtimeId}:${OBSERVER_VERSION}`;
+  if (window.__memorSightGuard === guardKey) {
     return;
   }
+  if (typeof window.__memorSightCleanup === 'function') {
+    try {
+      window.__memorSightCleanup();
+    } catch {
+      // ignore stale cleanup error
+    }
+  }
+  window.__memorSightGuard = guardKey;
   window.__memorSightRuntimeId = runtimeId;
+
+  const SKIP_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'PATH', 'BUTTON']);
+  const BLOCK_TEXT_TAGS = new Set(['P', 'DIV', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE']);
+  const X_CHROME_ANCESTOR_SELECTOR =
+    '[data-testid="User-Name"], [data-testid="UserCell"], [data-testid="socialContext"], [data-testid="caret"], [data-testid="app-text-transition-container"], [role="group"], nav, time, button, [role="button"], [data-testid="tweetPhoto"], [data-testid="videoPlayer"], [data-testid="reply"], [data-testid="retweet"], [data-testid="like"], [data-testid="unlike"], [data-testid="bookmark"], [data-testid="removeBookmark"]';
 
   function extractReadableText(root) {
     if (!root) return '';
@@ -13,6 +28,10 @@
     }
 
     let out = '';
+    const ensureSpace = () => {
+      if (out && !/\s$/.test(out)) out += ' ';
+    };
+
     const walk = (node) => {
       if (!node) return;
       if (node.nodeType === 3) {
@@ -21,30 +40,73 @@
       }
       if (node.nodeType === 1) {
         const tag = (node.tagName || '').toUpperCase();
+        if (SKIP_TEXT_TAGS.has(tag)) return;
         if (tag === 'IMG') {
           const alt = typeof node.getAttribute === 'function' ? node.getAttribute('alt') : '';
           if (alt) out += alt;
           return;
         }
         if (tag === 'BR') {
-          out += ' ';
+          ensureSpace();
           return;
         }
+        const ariaHidden = typeof node.getAttribute === 'function' ? node.getAttribute('aria-hidden') : null;
+        if (ariaHidden === 'true') return;
+
+        const isBlock = BLOCK_TEXT_TAGS.has(tag);
+        if (isBlock) ensureSpace();
+
         const list = node.childNodes;
         if (list && list.length > 0) {
           for (let i = 0; i < list.length; i++) {
             walk(list[i]);
           }
-          return;
-        }
-        if (node.textContent) {
+        } else if (node.textContent) {
           out += node.textContent;
         }
+
+        if (isBlock) ensureSpace();
       }
     };
 
     walk(root);
-    return out.replace(/\s+/g, ' ').trim() || String(root.textContent || '').replace(/\s+/g, ' ').trim();
+    const walked = out.replace(/\s+/g, ' ').trim();
+    if (walked) return walked;
+
+    const rootTag = (root.tagName || '').toUpperCase();
+    if (root.nodeType === 1 && !SKIP_TEXT_TAGS.has(rootTag)) {
+      const inner = typeof root.innerText === 'string' ? root.innerText.replace(/\s+/g, ' ').trim() : '';
+      if (inner) return inner;
+      const rawText = typeof root.textContent === 'string' ? root.textContent.replace(/\s+/g, ' ').trim() : '';
+      if (rawText) return rawText;
+    }
+    return '';
+  }
+
+  function stripTranslationChrome(text) {
+    if (!text) return '';
+    return String(text)
+      .replace(
+        /^[\s∅⊘•·]*(?:auto[- ]translated|translated from [\p{L}\s()/-]{2,40})\s*(?:[•·|]\s*)?(?:show original|view original|see original|rate this translation|translated by grok)\s*/iu,
+        ''
+      )
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function isChromeOnlyCaptionText(text) {
+    const t = String(text || '').trim();
+    if (!t) return true;
+    if (
+      /^(?:[\s∅⊘•·]*(?:translated from [\p{L}\s()/-]{2,40}|auto[- ]translated(?:\s+from\s+[\p{L}\s()/-]{2,40})?|translated by grok)(?:\s*(?:show original|view original|see original|rate this translation))?)$/iu.test(
+        t
+      )
+    ) {
+      return true;
+    }
+    return /^(?:show original|view original|see original|translate post|see translation|rate this translation|show more|show less|read more|replying to\b.*|edited|pinned|ad|promoted|\d+[smhd]|\d+:\d+(?:\s*(?:am|pm))?|@[\w.]{1,40}|[\d,.]+[kmb]?)$/iu.test(
+      t
+    );
   }
 
   function queryFirstNonEmptyText(container, selectors) {
@@ -52,8 +114,8 @@
       if (container && typeof container.querySelector === 'function') {
         for (const sel of selectors) {
           const el = container.querySelector(sel);
-          const txt = extractReadableText(el);
-          if (txt) return txt;
+          const txt = stripTranslationChrome(extractReadableText(el));
+          if (txt && !isChromeOnlyCaptionText(txt)) return txt;
         }
       }
       return '';
@@ -62,13 +124,13 @@
       const nodes = container.querySelectorAll(sel);
       if (nodes && nodes.length > 0) {
         for (const el of nodes) {
-          const txt = extractReadableText(el);
-          if (txt) return txt;
+          const txt = stripTranslationChrome(extractReadableText(el));
+          if (txt && !isChromeOnlyCaptionText(txt)) return txt;
         }
       } else if (typeof container.querySelector === 'function') {
         const el = container.querySelector(sel);
-        const txt = extractReadableText(el);
-        if (txt) return txt;
+        const txt = stripTranslationChrome(extractReadableText(el));
+        if (txt && !isChromeOnlyCaptionText(txt)) return txt;
       }
     }
     return '';
@@ -191,21 +253,40 @@
     return { accountUsername, accountDisplayName };
   }
 
+  function parseXDocumentCaption(title, ogDescription) {
+    const meta = String(ogDescription || '').replace(/\s+/g, ' ').trim();
+    if (meta && !/^(log in|sign up|explore|home|x \(formerly twitter\)|see what’s happening)/i.test(meta)) {
+      return meta;
+    }
+    const raw = String(title || '').replace(/\s+/g, ' ').trim();
+    if (!raw) return '';
+    const cleaned = raw.replace(/\s*\/\s*(?:X|Twitter)$/i, '').trim();
+    const quotedMatch = /(?:on X|on Twitter):\s*["“]([\s\S]+)["”]$/i.exec(cleaned);
+    if (quotedMatch && quotedMatch[1]) {
+      const inner = quotedMatch[1].replace(/\s+https?:\/\/t\.co\/\S+$/i, '').trim();
+      if (inner) return inner;
+    }
+    return '';
+  }
+
   function findXTweetContainer(control) {
-    const direct = control.closest?.('article[data-testid="tweet"], article') || null;
+    const direct =
+      control.closest?.('article[data-testid="tweet"], article, [role="article"]') || null;
     if (direct) return direct;
 
     const modal =
-      control.closest?.('[aria-modal="true"]') ||
-      (typeof document.querySelector === 'function' ? document.querySelector('[aria-modal="true"]') : null);
+      control.closest?.('[aria-modal="true"], [data-testid="Layer"], [role="dialog"]') ||
+      (typeof document.querySelector === 'function'
+        ? document.querySelector('[aria-modal="true"], [data-testid="Layer"], [role="dialog"]')
+        : null);
     if (modal && typeof modal.querySelector === 'function') {
-      const inModal = modal.querySelector('article[data-testid="tweet"], article');
+      const inModal = modal.querySelector('article[data-testid="tweet"], article, [role="article"]');
       if (inModal) return inModal;
     }
 
     const urlInfo = parseXStatusUrl(window.location.pathname || '');
     if (urlInfo.postId && typeof document.querySelectorAll === 'function') {
-      const articles = document.querySelectorAll('article[data-testid="tweet"]');
+      const articles = document.querySelectorAll('article[data-testid="tweet"], article, [role="article"]');
       for (const art of articles) {
         if (typeof art.querySelector === 'function' && art.querySelector(`a[href*="/status/${urlInfo.postId}"]`)) {
           return art;
@@ -216,32 +297,111 @@
       }
     }
 
-    return modal || null;
+    return modal || control.closest?.('[data-testid="cellInnerDiv"]') || null;
   }
 
-  function extractXContainerText(container) {
-    if (!container) return null;
-    const primary = queryFirstNonEmptyText(container, [
-      '[data-testid="tweetText"]',
-      '[data-testid="twitter-article-title"]',
-      '[data-testid="twitterArticleRichTextView"]',
-      '[data-testid="card.layoutLarge.detail"]',
-      '[data-testid="card.layoutSmall.detail"]',
-      '[data-testid="card.wrapper"]',
-      '[data-testid="cardPoll"]',
-    ]);
-    if (primary) return primary;
+  function isInsideQuoteTweet(el, container) {
+    if (!el || typeof el.closest !== 'function') return false;
+    const quoteLink = el.closest('[role="link"][tabindex="0"]');
+    return Boolean(quoteLink && quoteLink !== container);
+  }
 
+  function pickCleanCaptionFromNodes(nodes, container, skipValues, skipChromeCheck = false) {
+    if (!nodes || nodes.length === 0) return '';
+    let quotedFallback = '';
+    for (const el of nodes) {
+      if (!el || el === container) continue;
+      if (
+        !skipChromeCheck &&
+        typeof el.closest === 'function' &&
+        el.closest(X_CHROME_ANCESTOR_SELECTOR)
+      ) {
+        continue;
+      }
+      const txt = stripTranslationChrome(extractReadableText(el));
+      if (!txt || isChromeOnlyCaptionText(txt)) continue;
+      if (skipValues && skipValues.has(txt.toLowerCase())) continue;
+      if (isInsideQuoteTweet(el, container)) {
+        if (!quotedFallback) quotedFallback = txt;
+        continue;
+      }
+      return txt;
+    }
+    return quotedFallback;
+  }
+
+  function extractXContainerText(container, authorMeta) {
+    if (!container) return { text: null, source: 'no-container', counts: {} };
+    const skipValues = new Set();
+    if (authorMeta?.postAuthorName) skipValues.add(authorMeta.postAuthorName.trim().toLowerCase());
+    if (authorMeta?.postAuthorHandle) {
+      const h = authorMeta.postAuthorHandle.trim().replace(/^@/, '').toLowerCase();
+      skipValues.add(h);
+      skipValues.add(`@${h}`);
+    }
+
+    const primarySelectors = [
+      { sel: '[data-testid="tweetText"]', src: 'tweetText' },
+      { sel: '[data-testid="noteTweet"]', src: 'noteTweet' },
+      { sel: '[data-testid="twitter-article-title"]', src: 'articleTitle' },
+      { sel: '[data-testid="twitterArticleRichTextView"]', src: 'articleBody' },
+      { sel: '[data-testid="twitterArticleReadView"]', src: 'articleRead' },
+      { sel: '[data-testid*="tweetText"]', src: 'tweetTextWild' },
+      { sel: '[data-testid*="noteTweet"]', src: 'noteTweetWild' },
+      { sel: '[data-testid="card.layoutLarge.detail"]', src: 'cardLarge' },
+      { sel: '[data-testid="card.layoutSmall.detail"]', src: 'cardSmall' },
+      { sel: '[data-testid="card.wrapper"]', src: 'cardWrapper' },
+      { sel: '[data-testid="cardPoll"]', src: 'cardPoll' },
+    ];
+
+    const counts = {};
     if (typeof container.querySelectorAll === 'function') {
+      for (const { sel, src } of primarySelectors) {
+        const list = container.querySelectorAll(sel);
+        if (src === 'tweetText') counts.tweetText = list?.length || 0;
+        const nodes =
+          list && list.length > 0
+            ? list
+            : typeof container.querySelector === 'function'
+              ? [container.querySelector(sel)].filter(Boolean)
+              : [];
+        const found = pickCleanCaptionFromNodes(nodes, container, skipValues, true);
+        if (found) return { text: found, source: src, counts };
+      }
+
+      const langDirNodes = container.querySelectorAll('[lang][dir="auto"], [dir="auto"][lang]');
+      counts.langDir = langDirNodes?.length || 0;
+      const langDirFound = pickCleanCaptionFromNodes(langDirNodes, container, skipValues, false);
+      if (langDirFound) return { text: langDirFound, source: 'lang+dir', counts };
+
+      const langNodes = container.querySelectorAll('[lang]');
+      counts.lang = langNodes?.length || 0;
+      const langFound = pickCleanCaptionFromNodes(langNodes, container, skipValues, false);
+      if (langFound) return { text: langFound, source: 'lang', counts };
+
+      const dirNodes = container.querySelectorAll('div[dir="auto"], span[dir="auto"], p[dir="auto"], [data-testid*="translat"]');
+      counts.dirAuto = dirNodes?.length || 0;
+      const dirFound = pickCleanCaptionFromNodes(dirNodes, container, skipValues, false);
+      if (dirFound) return { text: dirFound, source: 'dirAuto', counts };
+
       const imgs = container.querySelectorAll('[data-testid="tweetPhoto"] img[alt], img[alt]');
       for (const img of imgs) {
         const alt = (img.getAttribute?.('alt') || '').trim();
-        if (alt && !/^(image|photo|video|gif|embedded video|avatar|profile picture)$/i.test(alt)) {
-          return `[Media] ${alt}`;
+        if (
+          alt &&
+          !/^(image|photo|video|gif|embedded video|avatar|profile picture|画像|写真|動画)$/i.test(alt)
+        ) {
+          return { text: `[Media] ${alt}`, source: 'mediaAlt', counts };
         }
       }
+      return { text: null, source: 'none', counts };
     }
-    return null;
+
+    const legacy = queryFirstNonEmptyText(
+      container,
+      primarySelectors.map((p) => p.sel)
+    );
+    return { text: legacy || null, source: legacy ? 'legacyQuery' : 'none', counts };
   }
 
   function extractXPostMetadata(control) {
@@ -310,21 +470,6 @@
         )
       );
 
-    let postText = extractXContainerText(article);
-    if (!postText && article !== document) {
-      const docUrlInfo = parseXStatusUrl(window.location.pathname);
-      if (docUrlInfo.postId && docUrlInfo.postId === postId && typeof document.querySelectorAll === 'function') {
-        const candidates = document.querySelectorAll('article[data-testid="tweet"]');
-        for (const cand of candidates) {
-          if (cand === article) continue;
-          if (cand.querySelector?.(`a[href*="/status/${postId}"]`)) {
-            postText = extractXContainerText(cand);
-            if (postText) break;
-          }
-        }
-      }
-    }
-
     let postAuthorName = null;
     const userNameEl = typeof article.querySelector === 'function' ? article.querySelector('[data-testid="User-Name"]') : null;
     if (userNameEl) {
@@ -339,14 +484,56 @@
       }
     }
 
+    const authorMeta = { postAuthorName, postAuthorHandle };
+    let textRes = extractXContainerText(article, authorMeta);
+    const docUrlInfo = parseXStatusUrl(window.location.pathname);
+
+    if (!textRes.text && article !== document && docUrlInfo.postId && docUrlInfo.postId === postId) {
+      if (typeof document.querySelectorAll === 'function') {
+        const candidates = document.querySelectorAll('article[data-testid="tweet"], article, [role="article"]');
+        for (const cand of candidates) {
+          if (cand === article) continue;
+          if (cand.querySelector?.(`a[href*="/status/${postId}"]`)) {
+            const candRes = extractXContainerText(cand, authorMeta);
+            if (candRes.text) {
+              textRes = { ...candRes, source: `docArticle:${candRes.source}` };
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (!textRes.text && docUrlInfo.postId && (!postId || docUrlInfo.postId === postId)) {
+      const ogEl =
+        typeof document.querySelector === 'function'
+          ? document.querySelector('meta[property="og:description"], meta[name="description"]')
+          : null;
+      const ogDesc = ogEl?.getAttribute?.('content') || '';
+      const fromDoc = parseXDocumentCaption(document.title || '', ogDesc);
+      if (fromDoc) {
+        textRes = {
+          text: fromDoc,
+          source: ogDesc ? 'metaOg' : 'documentTitle',
+          counts: textRes.counts,
+        };
+      }
+    }
+
     return {
       postId,
       postUrl,
-      postText,
+      postText: textRes.text,
       postAuthorHandle,
       postAuthorName,
       hasMedia,
       quotedPostUrl,
+      textDebug: {
+        ver: OBSERVER_VERSION,
+        src: textRes.source,
+        tag: article.tagName || 'UNKNOWN',
+        ...textRes.counts,
+      },
     };
   }
 
@@ -450,6 +637,8 @@
       queryFirstNonEmptyText(container, [
         '[data-testid="postText"]',
         '[data-testid="postCard"]',
+        '[lang][dir="auto"]',
+        'div[dir="auto"]',
       ]) || null;
     const hasMedia =
       typeof container.querySelector === 'function' &&
@@ -881,12 +1070,19 @@
       : `evt_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   }
 
-  function buildEventPayload(eventType, control, beforeState, afterState, customDedupeKey) {
+  function buildEventPayload(
+    eventType,
+    control,
+    beforeState,
+    afterState,
+    customDedupeKey,
+    preClickMeta
+  ) {
     const adapter = resolvePlatformObserver();
     const nowIso = new Date().toISOString();
     const { accountUsername, accountDisplayName } = adapter.readLoggedInAccount();
     const isFollow = eventType === 'follow' || eventType === 'unfollow';
-    const postMeta = isFollow
+    const liveMeta = isFollow
       ? {
           postId: null,
           postUrl: null,
@@ -897,8 +1093,26 @@
           quotedPostUrl: null,
           targetKind: null,
           videoTitle: null,
+          textDebug: null,
         }
       : adapter.extractPostMetadata(control);
+    const postMeta = isFollow
+      ? liveMeta
+      : {
+          ...liveMeta,
+          postId: liveMeta.postId || preClickMeta?.postId || null,
+          postUrl: liveMeta.postUrl || preClickMeta?.postUrl || null,
+          postText: liveMeta.postText || preClickMeta?.postText || null,
+          postAuthorHandle: liveMeta.postAuthorHandle || preClickMeta?.postAuthorHandle || null,
+          postAuthorName: liveMeta.postAuthorName || preClickMeta?.postAuthorName || null,
+          hasMedia: Boolean(liveMeta.hasMedia || preClickMeta?.hasMedia),
+          quotedPostUrl: liveMeta.quotedPostUrl || preClickMeta?.quotedPostUrl || null,
+          textDebug: liveMeta.postText
+            ? liveMeta.textDebug
+            : preClickMeta?.postText
+              ? { ...(preClickMeta.textDebug || {}), src: `preClick:${preClickMeta.textDebug?.src || 'unknown'}` }
+              : liveMeta.textDebug,
+        };
     const followMeta = isFollow
       ? adapter.extractFollowTarget(control)
       : { targetUsername: null, targetDisplayName: null, targetUrl: null };
@@ -917,6 +1131,7 @@
     };
     if (postMeta.targetKind) rawMetaObj.targetKind = postMeta.targetKind;
     if (postMeta.videoTitle) rawMetaObj.videoTitle = postMeta.videoTitle;
+    if (postMeta.textDebug) rawMetaObj.textDebug = postMeta.textDebug;
 
     return {
       id: createEventId(),
@@ -959,9 +1174,12 @@
   function watchControlTransition(control, beforeState, adapter) {
     if (pendingTransitions.has(control)) return;
 
+    const preClickMeta =
+      beforeState.category === 'follow' ? null : adapter.extractPostMetadata(control);
+
     const scope =
       control.closest(adapter.scopeSelector) ||
-      (adapter.id === 'x' ? control.closest('[aria-modal="true"]') : null) ||
+      (adapter.id === 'x' ? control.closest('[aria-modal="true"], [data-testid="Layer"], [role="dialog"]') : null) ||
       control;
     const groupContainer = typeof control.closest === 'function' ? control.closest('[role="group"]') : null;
 
@@ -974,7 +1192,14 @@
 
       diagnostics.confirmedTransitions++;
       diagnostics.lastSignalAt = new Date().toISOString();
-      const payload = buildEventPayload(eventType, currentControl, beforeState, afterState);
+      const payload = buildEventPayload(
+        eventType,
+        currentControl,
+        beforeState,
+        afterState,
+        undefined,
+        preClickMeta
+      );
       if (eventType === 'like' && payload.postId) {
         scannedLikedPostIds.add(`${adapter.id}:${payload.postId}`);
       }
@@ -1218,65 +1443,66 @@
     });
   }
 
+  const onKeyDown = (e) => {
+    const target = e.target;
+    const isEditable =
+      target &&
+      typeof target.closest === 'function' &&
+      Boolean(target.closest('input, textarea, [contenteditable="true"]'));
+    if (isEditable && (e.ctrlKey || e.metaKey) && e.key === 'Enter' && resolvePlatformObserver().id === 'youtube') {
+      tryWatchYouTubeCommentSubmit(target, true);
+      return;
+    }
+    if (!isEditable && (e.key === 'l' || e.key === 'L') && resolvePlatformObserver().id === 'x') {
+      const focusedArticle = document.activeElement?.closest?.('article[data-testid="tweet"], article, [role="article"]');
+      const likeBtn = focusedArticle?.querySelector?.('[data-testid="like"], [data-testid="unlike"]');
+      if (likeBtn) {
+        handlePreAction({ target: likeBtn });
+      }
+      return;
+    }
+    if (e.key === 'Enter' || e.key === ' ') {
+      handlePreAction(e);
+    }
+  };
+
   document.addEventListener('pointerdown', handlePreAction, true);
   document.addEventListener('click', handlePreAction, true);
-  document.addEventListener(
-    'keydown',
-    (e) => {
-      const target = e.target;
-      const isEditable =
-        target &&
-        typeof target.closest === 'function' &&
-        Boolean(target.closest('input, textarea, [contenteditable="true"]'));
-      if (isEditable && (e.ctrlKey || e.metaKey) && e.key === 'Enter' && resolvePlatformObserver().id === 'youtube') {
-        tryWatchYouTubeCommentSubmit(target, true);
-        return;
-      }
-      if (!isEditable && (e.key === 'l' || e.key === 'L') && resolvePlatformObserver().id === 'x') {
-        const focusedArticle = document.activeElement?.closest?.('article[data-testid="tweet"], article');
-        const likeBtn = focusedArticle?.querySelector?.('[data-testid="like"], [data-testid="unlike"]');
-        if (likeBtn) {
-          handlePreAction({ target: likeBtn });
-        }
-        return;
-      }
-      if (e.key === 'Enter' || e.key === ' ') {
-        handlePreAction(e);
-      }
-    },
-    true
-  );
+  document.addEventListener('keydown', onKeyDown, true);
 
+  const onPopState = () => {
+    emitDiagnosticsHello('XAL_HELLO');
+    scheduleLikesPageScan();
+  };
   if (typeof window.addEventListener === 'function') {
     window.addEventListener('scroll', scheduleLikesPageScan, { passive: true });
-    window.addEventListener('popstate', () => {
+    window.addEventListener('popstate', onPopState);
+  }
+
+  const onVisibilityChange = () => {
+    if (!document.hidden) {
       emitDiagnosticsHello('XAL_HELLO');
       scheduleLikesPageScan();
-    });
-  }
-
+    }
+  };
   if (typeof document.addEventListener === 'function') {
-    document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) {
-        emitDiagnosticsHello('XAL_HELLO');
-        scheduleLikesPageScan();
-      }
-    });
+    document.addEventListener('visibilitychange', onVisibilityChange);
   }
 
-  if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage?.addListener) {
-    chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-      if (message?.type === 'XAL_SCAN_LIKES') {
-        const res = scanVisibleLikedPosts();
-        sendResponse(res);
-        return false;
-      }
-      if (message?.type === 'XAL_PING') {
-        sendResponse({ ok: true, url: window.location.href });
-        return false;
-      }
+  const onRuntimeMessage = (message, _sender, sendResponse) => {
+    if (message?.type === 'XAL_SCAN_LIKES') {
+      const res = scanVisibleLikedPosts();
+      sendResponse(res);
       return false;
-    });
+    }
+    if (message?.type === 'XAL_PING') {
+      sendResponse({ ok: true, version: OBSERVER_VERSION, url: window.location.href });
+      return false;
+    }
+    return false;
+  };
+  if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage?.addListener) {
+    chrome.runtime.onMessage.addListener(onRuntimeMessage);
   }
 
   if (typeof chrome !== 'undefined' && typeof chrome.runtime?.id === 'string') {
@@ -1284,7 +1510,20 @@
   }
   scheduleLikesPageScan();
 
-  window.setInterval(() => {
+  const diagIntervalId = window.setInterval(() => {
     emitDiagnosticsHello('XAL_DIAGNOSTICS');
   }, 30000);
+
+  window.__memorSightCleanup = () => {
+    document.removeEventListener?.('pointerdown', handlePreAction, true);
+    document.removeEventListener?.('click', handlePreAction, true);
+    document.removeEventListener?.('keydown', onKeyDown, true);
+    window.removeEventListener?.('scroll', scheduleLikesPageScan);
+    window.removeEventListener?.('popstate', onPopState);
+    document.removeEventListener?.('visibilitychange', onVisibilityChange);
+    if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage?.removeListener) {
+      chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+    }
+    window.clearInterval?.(diagIntervalId);
+  };
 })();

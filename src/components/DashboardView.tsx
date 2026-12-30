@@ -230,7 +230,10 @@ export function DashboardView({ stats, recentActivities, onNavigate }: Dashboard
                         </>
                       )}
                     </div>
-                    <p className="mt-0.5 text-[12px] text-neutral-300 line-clamp-2 leading-snug">
+                    <p
+                      dir="auto"
+                      className="mt-0.5 text-[12px] text-neutral-300 line-clamp-2 leading-snug"
+                    >
                       {getActivityDisplayText(ev)}
                     </p>
                   </div>

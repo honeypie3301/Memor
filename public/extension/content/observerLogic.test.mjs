@@ -5,8 +5,11 @@ import {
   classifyBskyControlState,
   classifyYouTubeControlState,
   extractReadableText,
+  isChromeOnlyCaptionText,
+  stripTranslationChrome,
   resolveTransitionEventType,
   parseStatusUrl,
+  parseXDocumentCaption,
   parseBskyPostUrl,
   parseYouTubeUrl,
   isSupportedPlatformUrl,
@@ -81,6 +84,32 @@ test('extractReadableText preserves inline emoji img alt attributes and spaces',
     ],
   };
   assert.equal(extractReadableText(emojiOnly), '🔥');
+
+  const multiLangWithUi = {
+    nodeType: 1,
+    tagName: 'DIV',
+    textContent: 'ignored',
+    childNodes: [
+      { nodeType: 1, tagName: 'DIV', childNodes: [{ nodeType: 3, nodeValue: '娘を愛する人魚のお母さん' }] },
+      { nodeType: 1, tagName: 'BUTTON', childNodes: [{ nodeType: 3, nodeValue: 'Show original' }] },
+      { nodeType: 1, tagName: 'SVG', childNodes: [{ nodeType: 3, nodeValue: 'icon' }] },
+      { nodeType: 1, tagName: 'DIV', childNodes: [{ nodeType: 3, nodeValue: 'A mermaid mom who loves her daughter' }] },
+    ],
+  };
+  assert.equal(
+    extractReadableText(multiLangWithUi),
+    '娘を愛する人魚のお母さん A mermaid mom who loves her daughter'
+  );
+
+  assert.equal(
+    stripTranslationChrome('∅ Translated from Japanese Show original A mermaid mom who loves her daughter'),
+    'A mermaid mom who loves her daughter'
+  );
+  assert.equal(isChromeOnlyCaptionText('Translated from Japanese'), true);
+  assert.equal(isChromeOnlyCaptionText('Translated from 日本語'), true);
+  assert.equal(isChromeOnlyCaptionText('Show original'), true);
+  assert.equal(isChromeOnlyCaptionText('مرحبا بالعالم'), false);
+  assert.equal(isChromeOnlyCaptionText('A mermaid mom who loves her daughter'), false);
 });
 
 test('parseStatusUrl, Bluesky/YouTube URLs, and detectBrowserName work accurately', () => {
@@ -107,4 +136,20 @@ test('parseStatusUrl, Bluesky/YouTube URLs, and detectBrowserName work accuratel
 
   assert.equal(detectBrowserName('Mozilla/5.0 Chrome/128.0.0.0 Safari/537.36 OPR/114.0.0.0 (Edition gx)'), 'opera_gx');
   assert.equal(detectBrowserName('Mozilla/5.0 Edg/128.0.0.0'), 'edge');
+
+  assert.equal(
+    parseXDocumentCaption(
+      'Artist on X: "A mermaid mom who loves her daughter https://t.co/xyz123" / X',
+      ''
+    ),
+    'A mermaid mom who loves her daughter'
+  );
+  assert.equal(
+    parseXDocumentCaption(
+      'Artist on X: "fallback" / X',
+      '娘を愛する人魚のお母さん 🧜‍♀️'
+    ),
+    '娘を愛する人魚のお母さん 🧜‍♀️'
+  );
+  assert.equal(parseXDocumentCaption('Home / X', 'Log in to X to see more'), '');
 });

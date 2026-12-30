@@ -169,6 +169,7 @@ const ActivityTableRow = memo(function ActivityTableRow({
       </td>
       <td className={`${tableCellPad} align-top max-w-md`}>
         <p
+          dir="auto"
           className={`text-[12px] leading-snug text-neutral-200 ${
             truncateText ? 'truncate' : 'break-words'
           }`}
@@ -278,6 +279,7 @@ const ActivityCardItem = memo(function ActivityCardItem({
         </div>
 
         <p
+          dir="auto"
           className={`mt-1.5 text-[12px] leading-snug text-neutral-200 ${
             truncateText ? 'truncate' : 'line-clamp-3 break-words'
           }`}
@@ -376,7 +378,10 @@ const ActivityListRow = memo(function ActivityListRow({
                 <ArrowUpRight className="w-2.5 h-2.5" strokeWidth={1.7} />
               </button>
             )}
-            <span className="text-[12px] text-neutral-300 truncate min-w-0 flex-1">
+            <span
+              dir="auto"
+              className="text-[12px] text-neutral-300 truncate min-w-0 flex-1"
+            >
               {bodyText}
             </span>
           </div>
@@ -446,6 +451,7 @@ const ActivityListRow = memo(function ActivityListRow({
             </div>
 
             <p
+              dir="auto"
               className={`mt-0.5 text-[12px] leading-snug text-neutral-200 ${
                 truncateText ? 'truncate' : 'break-words'
               }`}

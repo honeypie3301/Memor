@@ -35,7 +35,13 @@ test('xObserver.js initializes in content-script VM and captures confirmed state
       this.attrs[name] = value;
     }
     closest(selector) {
-      return this._closestMap.get(selector) ?? null;
+      if (this._closestMap.has(selector)) return this._closestMap.get(selector);
+      const wanted = String(selector).split(',').map((s) => s.trim()).filter(Boolean);
+      for (const [key, val] of this._closestMap.entries()) {
+        const keyParts = String(key).split(',').map((s) => s.trim());
+        if (wanted.some((w) => keyParts.includes(w))) return val;
+      }
+      return null;
     }
     querySelector(selector) {
       return this._queryMap.get(selector) ?? null;
@@ -171,7 +177,7 @@ test('xObserver.js initializes in content-script VM and captures confirmed state
   lightboxArticle._queryMap.set('[data-testid="tweetText"]', emojiTweetText);
 
   const modalContainer = new MockElement({ 'aria-modal': 'true' });
-  modalContainer._queryMap.set('article[data-testid="tweet"], article', lightboxArticle);
+  modalContainer._queryMap.set('article[data-testid="tweet"], article, [role="article"]', lightboxArticle);
 
   const modalLikeBtn = new MockElement({ 'data-testid': 'like', 'aria-label': 'Like', 'aria-pressed': 'false' });
   modalLikeBtn._closestMap.set('button, [role="button"]', modalLikeBtn);
@@ -186,6 +192,81 @@ test('xObserver.js initializes in content-script VM and captures confirmed state
   assert.equal(sentMessages.length, 3);
   assert.equal(sentMessages[2].event.postId, '190000000099');
   assert.equal(sentMessages[2].event.postText, '🔥');
+
+  // Test auto-translated X post where [data-testid="tweetText"] is absent and caption lives in [lang][dir="auto"]
+  const translationHeaderEl = new MockElement({ dir: 'auto' }, 'Translated from Japanese');
+  const translatedCaptionEl = new MockElement({ lang: 'en', dir: 'auto' }, 'A mermaid mom who loves her daughter');
+  const translatedArticle = new MockElement({ 'data-testid': 'tweet' });
+  translatedArticle._queryMap.set('a[href*="/status/"]', [new MockElement({ href: '/artist_jp/status/190000000123' })]);
+  translatedArticle._queryMap.set('[lang][dir="auto"], [dir="auto"][lang]', [translationHeaderEl, translatedCaptionEl]);
+
+  const transLikeBtn = new MockElement({ 'data-testid': 'like', 'aria-label': 'Like', 'aria-pressed': 'false' });
+  transLikeBtn._closestMap.set('button, [role="button"]', transLikeBtn);
+  transLikeBtn._closestMap.set('article[data-testid="tweet"], article', translatedArticle);
+  transLikeBtn._closestMap.set('article[data-testid="tweet"], [data-testid="UserCell"], main', translatedArticle);
+
+  listeners.get('pointerdown')({ target: transLikeBtn });
+  transLikeBtn.setAttribute('data-testid', 'unlike');
+  transLikeBtn.setAttribute('aria-label', 'Liked');
+  transLikeBtn.setAttribute('aria-pressed', 'true');
+  mutationCallback([]);
+
+  assert.equal(sentMessages.length, 4);
+  assert.equal(sentMessages[3].event.postId, '190000000123');
+  assert.equal(sentMessages[3].event.postText, 'A mermaid mom who loves her daughter');
+
+  // Test inline Japanese + emoji caption wrapped with translation banner inside tweetText
+  const jpBannerCaption = new MockElement(
+    { 'data-testid': 'tweetText' },
+    'Translated from Japanese Show original 娘を愛する人魚のお母さん 🧜‍♀️'
+  );
+  // Even if X wraps tweetText inside a clickable role="button" ancestor, explicit tweetText must still be captured
+  jpBannerCaption._closestMap.set(
+    '[data-testid="User-Name"], [data-testid="UserCell"], [data-testid="socialContext"], [data-testid="caret"], [data-testid="app-text-transition-container"], [role="group"], nav, time, button, [role="button"], [data-testid="tweetPhoto"], [data-testid="videoPlayer"], [data-testid="reply"], [data-testid="retweet"], [data-testid="like"], [data-testid="unlike"], [data-testid="bookmark"], [data-testid="removeBookmark"]',
+    new MockElement({ role: 'button' })
+  );
+  const jpArticle = new MockElement({ 'data-testid': 'tweet' });
+  jpArticle._queryMap.set('a[href*="/status/"]', [new MockElement({ href: '/artist_jp/status/190000000124' })]);
+  jpArticle._queryMap.set('[data-testid="tweetText"]', [jpBannerCaption]);
+
+  const jpLikeBtn = new MockElement({ 'data-testid': 'like', 'aria-label': 'Like', 'aria-pressed': 'false' });
+  jpLikeBtn._closestMap.set('button, [role="button"]', jpLikeBtn);
+  jpLikeBtn._closestMap.set('article[data-testid="tweet"], article', jpArticle);
+  jpLikeBtn._closestMap.set('article[data-testid="tweet"], [data-testid="UserCell"], main', jpArticle);
+
+  listeners.get('pointerdown')({ target: jpLikeBtn });
+  // Simulate React clearing tweetText before mutation callback fires (preClick snapshot must save it)
+  jpArticle._queryMap.delete('[data-testid="tweetText"]');
+  jpLikeBtn.setAttribute('data-testid', 'unlike');
+  jpLikeBtn.setAttribute('aria-label', 'Liked');
+  jpLikeBtn.setAttribute('aria-pressed', 'true');
+  mutationCallback([]);
+
+  assert.equal(sentMessages.length, 5);
+  assert.equal(sentMessages[4].event.postId, '190000000124');
+  assert.equal(sentMessages[4].event.postText, '娘を愛する人魚のお母さん 🧜‍♀️');
+  assert.match(JSON.parse(sentMessages[4].event.rawMeta).textDebug.src, /^preClick:/);
+
+  // Test X status/photo page document.title fallback when container has no caption nodes at all
+  sandbox.window.location.pathname = '/artist_jp/status/190000000125/photo/1';
+  sandbox.document.title = 'Artist on X: "Caption from title fallback https://t.co/abc" / X';
+  const emptyArticle = new MockElement({ 'data-testid': 'tweet' });
+  emptyArticle._queryMap.set('a[href*="/status/"]', [new MockElement({ href: '/artist_jp/status/190000000125' })]);
+  const emptyLikeBtn = new MockElement({ 'data-testid': 'like', 'aria-label': 'Like', 'aria-pressed': 'false' });
+  emptyLikeBtn._closestMap.set('button, [role="button"]', emptyLikeBtn);
+  emptyLikeBtn._closestMap.set('article[data-testid="tweet"], article', emptyArticle);
+  emptyLikeBtn._closestMap.set('article[data-testid="tweet"], [data-testid="UserCell"], main', emptyArticle);
+
+  listeners.get('pointerdown')({ target: emptyLikeBtn });
+  emptyLikeBtn.setAttribute('data-testid', 'unlike');
+  emptyLikeBtn.setAttribute('aria-label', 'Liked');
+  emptyLikeBtn.setAttribute('aria-pressed', 'true');
+  mutationCallback([]);
+
+  assert.equal(sentMessages.length, 6);
+  assert.equal(sentMessages[5].event.postId, '190000000125');
+  assert.equal(sentMessages[5].event.postText, 'Caption from title fallback');
+  assert.equal(JSON.parse(sentMessages[5].event.rawMeta).textDebug.src, 'documentTitle');
 });
 
 test('xObserver.js tracks YouTube dislikes, subscriptions, video title, and comment submissions', async () => {
