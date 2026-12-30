@@ -1,5 +1,7 @@
 # Memor
 
+**Windows desktop app.** In File Explorer, double-click [`build_memor_tauri.bat`](./build_memor_tauri.bat) to build the app. When the build finishes, open `Memor.exe` from your **Downloads** folder.
+
 Local-first social activity archiver for Windows paired with the **Memor Sight** Manifest V3 browser extension. Automatically records likes, unlikes, bookmarks, removed bookmarks, follows, and unfollows into a local SQLite database, and imports historical account archives.
 
 ## Key Features
