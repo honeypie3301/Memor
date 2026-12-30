@@ -201,3 +201,72 @@ pub struct DesktopPrefsPatch {
     pub launch_on_startup: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingXPostTarget {
+    pub post_id: Option<String>,
+    pub post_url: String,
+    pub row_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptionBackfillStatus {
+    pub state: String,
+    pub message: String,
+    pub checked_posts: i64,
+    pub total_posts: i64,
+    pub resolved_posts: i64,
+    pub updated_rows: i64,
+    pub skipped_posts: i64,
+    pub extension_version: Option<String>,
+    pub last_extension_poll_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Default for CaptionBackfillStatus {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_string(),
+            message: String::new(),
+            checked_posts: 0,
+            total_posts: 0,
+            resolved_posts: 0,
+            updated_rows: 0,
+            skipped_posts: 0,
+            extension_version: None,
+            last_extension_poll_at: None,
+            updated_at: None,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingXCaptionSummary {
+    pub missing_rows: i64,
+    pub unique_posts_count: i64,
+    pub unique_posts: Vec<MissingXPostTarget>,
+    pub backfill_requested: bool,
+    pub backfill_status: CaptionBackfillStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XCaptionUpdate {
+    pub post_id: Option<String>,
+    pub post_url: Option<String>,
+    pub post_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptionBackfillResult {
+    pub updated_rows: i64,
+    pub matched_posts: i64,
+    pub skipped_posts: i64,
+    pub missing_rows: i64,
+    pub unique_posts_count: i64,
+}

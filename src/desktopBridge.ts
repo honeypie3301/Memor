@@ -1,4 +1,6 @@
 import {
+  webApplyXCaptionUpdates,
+  webClearXCaptionBackfillRequest,
   webDeleteActivities,
   webExportActivities,
   webGetBridgeConfig,
@@ -7,11 +9,13 @@ import {
   webGetDesktopPrefs,
   webGetExtensionDiagnostics,
   webGetImportRuns,
+  webGetMissingXCaptionSummary,
   webGetStats,
   webImportFiles,
   webImportSampleArchive,
   webMarkBackupNow,
   webQueryActivities,
+  webRequestXCaptionBackfill,
   webResetPreviewData,
   webRestoreFromJsonBackup,
   webUpdateBridgeConfig,
@@ -23,11 +27,14 @@ import type {
   ActivityStats,
   BridgeConfig,
   BrowserInfo,
+  CaptionBackfillResult,
   DatabaseInfo,
   DesktopPrefs,
   ExtensionDiagnostics,
   ImportProgress,
   ImportRun,
+  MissingXCaptionSummary,
+  XCaptionUpdate,
 } from './types/activity';
 
 interface TauriInternals {
@@ -120,6 +127,35 @@ export const desktopBridge = {
       return tauriInvoke<number>('delete_activities', { ids });
     }
     return webDeleteActivities(ids);
+  },
+
+  async getMissingXCaptionSummary(): Promise<MissingXCaptionSummary> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<MissingXCaptionSummary>('get_missing_x_caption_summary');
+    }
+    return webGetMissingXCaptionSummary();
+  },
+
+  async requestXCaptionBackfill(): Promise<MissingXCaptionSummary> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<MissingXCaptionSummary>('request_x_caption_backfill');
+    }
+    return webRequestXCaptionBackfill();
+  },
+
+  async clearXCaptionBackfillRequest(): Promise<void> {
+    if (isTauriRuntime()) {
+      await tauriInvoke('clear_x_caption_backfill_request');
+      return;
+    }
+    await webClearXCaptionBackfillRequest();
+  },
+
+  async applyXCaptionUpdates(updates: XCaptionUpdate[]): Promise<CaptionBackfillResult> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<CaptionBackfillResult>('apply_x_caption_updates', { updates });
+    }
+    return webApplyXCaptionUpdates(updates);
   },
 
   async pickAndImportArchive(): Promise<ImportRun | null> {

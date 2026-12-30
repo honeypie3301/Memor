@@ -168,3 +168,69 @@ test('executeSyncCycle keeps full queue and reports accurate count when batch re
   assert.deepEqual(reportedStatuses, [20]);
   assert.equal(harness.storageUpdates.at(-1).pendingCount, 20);
 });
+
+test('executeSyncCycle forwards extensionVersion and returns backfillRequested on health check', async () => {
+  const harness = createQueueHarness([]);
+  let requestedUrl = '';
+
+  const fetchFn = async (url) => {
+    requestedUrl = url;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, backfillRequested: true }),
+    };
+  };
+
+  const result = await executeSyncCycle({
+    config: { bridgePort: 47832, bridgeSecret: 'secret123' },
+    browser: 'opera_gx',
+    extensionId: 'ext_1',
+    extensionVersion: '1.0.3',
+    ...harness,
+    fetchFn,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.backfillRequested, true);
+  assert.equal(requestedUrl, 'http://127.0.0.1:47832/api/v1/health?pendingCount=0&v=1.0.3');
+});
+
+test('executeSyncCycle forwards extensionVersion and returns backfillRequested on batch sync', async () => {
+  const harness = createQueueHarness(makeEvents(2));
+  let postedBody = null;
+
+  const fetchFn = async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    if (url.endsWith('/api/v1/events/batch')) {
+      postedBody = body;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ackIds: body.events.map((e) => e.id),
+          duplicateIds: [],
+          backfillRequested: true,
+        }),
+      };
+    }
+    if (url.endsWith('/api/v1/queue-status')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const result = await executeSyncCycle({
+    config: { bridgePort: 47832, bridgeSecret: 'secret123' },
+    browser: 'opera_gx',
+    extensionId: 'ext_1',
+    extensionVersion: '1.0.3',
+    ...harness,
+    fetchFn,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.backfillRequested, true);
+  assert.equal(postedBody.extensionVersion, '1.0.3');
+});
+

@@ -2,12 +2,19 @@ import { useEffect, useState } from 'react';
 import { Copy, Eye, EyeOff, RefreshCw } from 'lucide-react';
 import { desktopBridge } from '../desktopBridge';
 import { getRegisteredPlatforms } from '../lib/platforms/registry';
-import type { BridgeConfig, BrowserInfo, ExtensionDiagnostics } from '../types/activity';
+import type {
+  BridgeConfig,
+  BrowserInfo,
+  ExtensionDiagnostics,
+  MissingXCaptionSummary,
+} from '../types/activity';
 
 interface ExtensionViewProps {
   browsers: BrowserInfo[];
   bridgeConfig: BridgeConfig;
   diagnostics: ExtensionDiagnostics;
+  missingXSummary: MissingXCaptionSummary;
+  onMissingXSummaryChange: (summary: MissingXCaptionSummary) => void;
   onRefresh: () => Promise<void>;
   onUpdateBridgeConfig: (partial: Partial<BridgeConfig>) => Promise<void>;
   onRotateSecret: () => Promise<void>;
@@ -17,6 +24,8 @@ export function ExtensionView({
   browsers,
   bridgeConfig,
   diagnostics,
+  missingXSummary,
+  onMissingXSummaryChange,
   onRefresh,
   onUpdateBridgeConfig,
   onRotateSecret,
@@ -28,6 +37,8 @@ export function ExtensionView({
   );
   const [savingBridge, setSavingBridge] = useState(false);
   const [bridgeFeedback, setBridgeFeedback] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const [updatingCaptions, setUpdatingCaptions] = useState(false);
+  const [captionFeedback, setCaptionFeedback] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -360,6 +371,173 @@ export function ExtensionView({
           )}
         </section>
       </div>
+
+      <section className="border border-neutral-800 bg-black p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-xs font-medium text-neutral-200">Missing X Captions</h3>
+            <p className="mt-1 text-xs text-neutral-400">
+              Scans saved X rows with blank captions or legacy placeholders such as{' '}
+              <code className="font-mono text-neutral-300">[Media] @handle</code>, resolves each unique
+              post using Memor Sight&apos;s caption extractor, and updates matching rows in place without
+              changing timestamps, event types, author metadata, or valid captions.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {missingXSummary.backfillRequested && (
+              <button
+                type="button"
+                onClick={async () => {
+                  await desktopBridge.clearXCaptionBackfillRequest();
+                  const next = await desktopBridge.getMissingXCaptionSummary();
+                  onMissingXSummaryChange(next);
+                  setCaptionFeedback('Cleared pending caption update request.');
+                }}
+                className="h-8 px-2.5 border border-neutral-800 bg-black text-xs text-neutral-300 hover:border-neutral-500 hover:text-white cursor-pointer whitespace-nowrap"
+              >
+                Cancel
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={updatingCaptions}
+              onClick={async () => {
+                setUpdatingCaptions(true);
+                setCaptionFeedback(null);
+                try {
+                  const next = await desktopBridge.requestXCaptionBackfill();
+                  onMissingXSummaryChange(next);
+                  if (next.uniquePostsCount === 0) {
+                    setCaptionFeedback('No X rows with missing or legacy placeholder captions found.');
+                  } else if (desktopBridge.isDesktop()) {
+                    setCaptionFeedback(
+                      `Queued update for ${next.uniquePostsCount} unique post(s) (${next.missingRows} row(s)). Memor Sight will process them on its next sync or immediately when clicked in the extension popup.`
+                    );
+                  } else {
+                    setCaptionFeedback(
+                      `Found ${next.uniquePostsCount} unique post(s) (${next.missingRows} row(s)) in Web Preview. Open Memor.exe with Memor Sight to fetch live X captions.`
+                    );
+                  }
+                } catch (err) {
+                  setCaptionFeedback(err instanceof Error ? err.message : String(err));
+                } finally {
+                  setUpdatingCaptions(false);
+                }
+              }}
+              className="h-8 px-3 border border-white bg-white text-black text-xs font-medium hover:bg-neutral-200 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              {updatingCaptions ? 'Checking...' : 'Update missing X captions'}
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 border border-neutral-800 bg-neutral-950 divide-y sm:divide-y-0 sm:divide-x divide-neutral-800 font-mono text-xs">
+          <div className="px-3 py-2.5">
+            <div className="text-[10px] uppercase tracking-[0.08em] text-neutral-500">Missing Rows</div>
+            <div className="mt-1 text-white tabular-nums">{missingXSummary.missingRows.toLocaleString()}</div>
+          </div>
+          <div className="px-3 py-2.5">
+            <div className="text-[10px] uppercase tracking-[0.08em] text-neutral-500">Unique Posts</div>
+            <div className="mt-1 text-white tabular-nums">{missingXSummary.uniquePostsCount.toLocaleString()}</div>
+          </div>
+          <div className="px-3 py-2.5">
+            <div className="text-[10px] uppercase tracking-[0.08em] text-neutral-500">Status</div>
+            <div className="mt-1 text-neutral-200">
+              {(() => {
+                const st = missingXSummary.backfillStatus;
+                if (st?.state === 'running') {
+                  return st.totalPosts > 0
+                    ? `Running (${st.checkedPosts}/${st.totalPosts})`
+                    : 'Running';
+                }
+                if (st?.state === 'error') return 'Error';
+                if (st?.state === 'completed') return 'Completed';
+                if (missingXSummary.backfillRequested || st?.state === 'queued') {
+                  return 'Queued for Memor Sight';
+                }
+                return missingXSummary.uniquePostsCount === 0 ? 'Up to date' : 'Ready';
+              })()}
+            </div>
+          </div>
+        </div>
+
+        {(() => {
+          const st = missingXSummary.backfillStatus;
+          const requiredVersion = '1.0.3';
+          const isVersionOlder = (version: string | null | undefined, minVersion: string) => {
+            if (!version) return false;
+            const a = version.split('.').map((n) => Number.parseInt(n, 10) || 0);
+            const b = minVersion.split('.').map((n) => Number.parseInt(n, 10) || 0);
+            for (let i = 0; i < Math.max(a.length, b.length); i++) {
+              const av = a[i] ?? 0;
+              const bv = b[i] ?? 0;
+              if (av !== bv) return av < bv;
+            }
+            return false;
+          };
+
+          let linkWarning: string | null = null;
+          let linkOk: string | null = null;
+          if (!diagnostics.bridgeListening) {
+            linkWarning = `Local bridge is offline (port ${diagnostics.bridgePort}). Keep Memor.exe running to receive captions.`;
+          } else if (!st?.lastExtensionPollAt) {
+            linkWarning =
+              'Memor Sight has not checked in yet — reload Memor Sight (v1.0.3) in opera://extensions, or open the extension popup and click "Update Missing X Captions".';
+          } else if (!st.extensionVersion) {
+            linkWarning =
+              'Older Memor Sight detected (no version header). Click "Prepare Extension Files" and reload Memor Sight (v1.0.3) in opera://extensions for automatic caption updates.';
+          } else if (isVersionOlder(st.extensionVersion, requiredVersion)) {
+            linkWarning = `Memor Sight v${st.extensionVersion} detected — reload extension to v${requiredVersion} for automatic caption updates.`;
+          } else {
+            linkOk = `Memor Sight v${st.extensionVersion} connected · Last check-in ${new Date(st.lastExtensionPollAt).toLocaleTimeString()}`;
+          }
+
+          return (
+            <div className="space-y-2">
+              {linkWarning && (
+                <div
+                  role="status"
+                  className="px-3 py-2 border border-white bg-neutral-950 font-mono text-[11px] text-white"
+                >
+                  {linkWarning}
+                </div>
+              )}
+              {!linkWarning && linkOk && (
+                <div className="px-3 py-2 border border-neutral-800 bg-neutral-950 font-mono text-[11px] text-neutral-400">
+                  {linkOk}
+                </div>
+              )}
+              {st && (st.state === 'queued' || st.state === 'running' || st.state === 'completed' || st.state === 'error') && (
+                <div
+                  role="status"
+                  className={`px-3 py-2 border font-mono text-[11px] space-y-1 ${
+                    st.state === 'error'
+                      ? 'border-white bg-neutral-950 text-white'
+                      : 'border-neutral-800 bg-neutral-950 text-neutral-300'
+                  }`}
+                >
+                  <div>{st.error ? `Error: ${st.error}` : st.message}</div>
+                  {(st.totalPosts > 0 || st.updatedRows > 0 || st.skippedPosts > 0) && (
+                    <div className="text-neutral-500 tabular-nums">
+                      Checked {st.checkedPosts}/{st.totalPosts} · Updated {st.updatedRows} row(s) · Skipped{' '}
+                      {st.skippedPosts}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {captionFeedback && (
+          <div
+            role="status"
+            className="px-3 py-2 border border-neutral-800 bg-neutral-950 font-mono text-[11px] text-neutral-300"
+          >
+            {captionFeedback}
+          </div>
+        )}
+      </section>
 
       <section className="border border-neutral-800 bg-black">
         <div className="px-4 py-3 border-b border-neutral-800 bg-neutral-950 flex items-center justify-between">

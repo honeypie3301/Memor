@@ -11,8 +11,8 @@ use db::{import_archive_zip_file, Database};
 use directories::ProjectDirs;
 use models::{
     ActivityEvent, ActivityFilter, ActivityPage, ActivityStats, BridgeConfig, BridgeConfigPatch,
-    BrowserInfo, DatabaseInfo, DesktopPrefs, DesktopPrefsPatch, ExtensionDiagnostics, ImportRun,
-    SelectorDiagnostic,
+    BrowserInfo, CaptionBackfillResult, DatabaseInfo, DesktopPrefs, DesktopPrefsPatch,
+    ExtensionDiagnostics, ImportRun, MissingXCaptionSummary, SelectorDiagnostic, XCaptionUpdate,
 };
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
@@ -71,6 +71,57 @@ fn query_activities(
 #[tauri::command]
 fn delete_activities(state: State<'_, AppState>, ids: Vec<String>) -> Result<usize, String> {
     state.db.delete_activities(&ids)
+}
+
+#[tauri::command]
+fn get_missing_x_caption_summary(
+    state: State<'_, AppState>,
+) -> Result<MissingXCaptionSummary, String> {
+    let requested = state.bridge.backfill_requested.load(Ordering::SeqCst);
+    let mut summary = state.db.list_missing_x_caption_targets(50, requested)?;
+    summary.backfill_status = state.bridge.get_backfill_status();
+    Ok(summary)
+}
+
+#[tauri::command]
+fn request_x_caption_backfill(
+    state: State<'_, AppState>,
+) -> Result<MissingXCaptionSummary, String> {
+    let mut summary = state.db.list_missing_x_caption_targets(50, false)?;
+    if summary.unique_posts_count > 0 {
+        state
+            .bridge
+            .set_backfill_queued(summary.unique_posts_count, summary.missing_rows);
+        summary.backfill_requested = true;
+    } else {
+        state.bridge.clear_backfill_request();
+        summary.backfill_requested = false;
+    }
+    summary.backfill_status = state.bridge.get_backfill_status();
+    Ok(summary)
+}
+
+#[tauri::command]
+fn clear_x_caption_backfill_request(state: State<'_, AppState>) {
+    state.bridge.clear_backfill_request();
+}
+
+#[tauri::command]
+fn apply_x_caption_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    updates: Vec<XCaptionUpdate>,
+) -> Result<CaptionBackfillResult, String> {
+    use tauri::Emitter;
+    let requested = state.bridge.backfill_requested.load(Ordering::SeqCst);
+    let result = state.db.apply_x_caption_updates(&updates, requested)?;
+    if result.unique_posts_count == 0 {
+        state.bridge.backfill_requested.store(false, Ordering::SeqCst);
+    }
+    if result.updated_rows > 0 || result.unique_posts_count == 0 {
+        let _ = app.emit("activities_updated", true);
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -902,6 +953,10 @@ fn main() {
             trim_memory,
             get_desktop_prefs,
             update_desktop_prefs,
+            get_missing_x_caption_summary,
+            request_x_caption_backfill,
+            clear_x_caption_backfill_request,
+            apply_x_caption_updates,
         ])
         .run(tauri::generate_context!());
 

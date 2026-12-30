@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyXCaptionUpdatesInMemory,
   computeActivityStats,
   deduplicateActivities,
+  extractMissingXCaptionSummary,
   filterAndPaginateActivities,
   getActivityDisplayText,
+  isMissingOrPlaceholderXCaption,
+  normalizeXPostUrl,
   parseRawMeta,
   serializeActivitiesToCsv,
 } from './activityStore';
@@ -275,3 +279,123 @@ test('getActivityDisplayText falls back cleanly through metadata and identifiers
     'No post text captured.'
   );
 });
+
+test('missing X caption detection, target grouping, and in-place updates preserve metadata', () => {
+  assert.equal(isMissingOrPlaceholderXCaption(null), true);
+  assert.equal(isMissingOrPlaceholderXCaption('   '), true);
+  assert.equal(isMissingOrPlaceholderXCaption('No post text captured.'), true);
+  assert.equal(isMissingOrPlaceholderXCaption('[Media] @alice'), true);
+  assert.equal(isMissingOrPlaceholderXCaption('[Media] Image'), true);
+  assert.equal(isMissingOrPlaceholderXCaption('[Media] 写真'), true);
+  assert.equal(isMissingOrPlaceholderXCaption('Translated from Japanese'), true);
+  assert.equal(isMissingOrPlaceholderXCaption('Translated from Japanese Show original'), true);
+  assert.equal(isMissingOrPlaceholderXCaption('[Media] A cat sitting on a keyboard'), false);
+  assert.equal(isMissingOrPlaceholderXCaption('Real caption text'), false);
+
+  assert.equal(
+    normalizeXPostUrl('12345', 'https://twitter.com/alice/status/12345/photo/1', null),
+    'https://x.com/alice/status/12345'
+  );
+  assert.equal(
+    normalizeXPostUrl('12345', null, 'bob'),
+    'https://x.com/bob/status/12345'
+  );
+  assert.equal(
+    normalizeXPostUrl('12345', null, null),
+    'https://x.com/i/status/12345'
+  );
+
+  const events: ActivityEvent[] = [
+    {
+      ...sampleEvents[0],
+      id: 'x_miss_1',
+      platform: 'x',
+      eventType: 'like',
+      postId: '9001',
+      postUrl: 'https://x.com/i/status/9001',
+      postText: '[Media] @artist_jp',
+      postAuthorHandle: 'artist_jp',
+      postAuthorName: 'Artist JP',
+      activityAt: '2026-01-01T12:00:00.000Z',
+      capturedAt: '2026-01-01T12:00:01.000Z',
+    },
+    {
+      ...sampleEvents[0],
+      id: 'x_miss_2',
+      platform: 'x',
+      eventType: 'bookmark',
+      postId: null,
+      postUrl: 'https://twitter.com/artist_jp/status/9001/photo/1',
+      postText: '',
+      postAuthorHandle: 'artist_jp',
+      postAuthorName: 'Artist JP',
+      activityAt: '2026-01-02T12:00:00.000Z',
+      capturedAt: '2026-01-02T12:00:01.000Z',
+    },
+    {
+      ...sampleEvents[0],
+      id: 'x_valid_1',
+      platform: 'x',
+      eventType: 'like',
+      postId: '9001',
+      postUrl: 'https://x.com/artist_jp/status/9001',
+      postText: 'Existing valid caption must stay untouched',
+      postAuthorHandle: 'artist_jp',
+    },
+    {
+      ...sampleEvents[0],
+      id: 'x_follow_1',
+      platform: 'x',
+      eventType: 'follow',
+      postId: null,
+      postUrl: null,
+      postText: null,
+    },
+    {
+      ...sampleEvents[0],
+      id: 'yt_miss_1',
+      platform: 'youtube',
+      eventType: 'like',
+      postId: '9002',
+      postUrl: 'https://www.youtube.com/watch?v=abc',
+      postText: null,
+    },
+  ];
+
+  const summary = extractMissingXCaptionSummary(events, 50, false);
+  assert.equal(summary.missingRows, 2);
+  assert.equal(summary.uniquePostsCount, 1);
+  assert.equal(summary.uniquePosts[0].postId, '9001');
+  assert.equal(summary.uniquePosts[0].postUrl, 'https://x.com/artist_jp/status/9001');
+  assert.equal(summary.uniquePosts[0].rowCount, 2);
+
+  // Incoming placeholder updates must be skipped
+  const skipped = applyXCaptionUpdatesInMemory(events, [
+    { postId: '9001', postUrl: null, postText: '[Media] @artist_jp' },
+  ]);
+  assert.equal(skipped.updatedRows, 0);
+  assert.equal(skipped.skippedPosts, 1);
+
+  const applied = applyXCaptionUpdatesInMemory(events, [
+    {
+      postId: '9001',
+      postUrl: 'https://x.com/artist_jp/status/9001',
+      postText: 'Translated from Japanese Show original A mermaid mom who loves her daughter',
+    },
+  ]);
+  assert.equal(applied.updatedRows, 2);
+  assert.equal(applied.matchedPosts, 1);
+  assert.equal(applied.updatedEvents[0].id, 'x_miss_1');
+  assert.equal(applied.updatedEvents[0].postText, 'A mermaid mom who loves her daughter');
+  assert.equal(applied.updatedEvents[0].activityAt, '2026-01-01T12:00:00.000Z');
+  assert.equal(applied.updatedEvents[0].eventType, 'like');
+  assert.equal(applied.updatedEvents[0].postAuthorHandle, 'artist_jp');
+  assert.equal(applied.updatedEvents[1].id, 'x_miss_2');
+  assert.equal(applied.updatedEvents[1].eventType, 'bookmark');
+  assert.equal(applied.updatedEvents[1].activityAt, '2026-01-02T12:00:00.000Z');
+  assert.equal(
+    applied.updatedEvents.some((ev) => ev.id === 'x_valid_1'),
+    false
+  );
+});
+

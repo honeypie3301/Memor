@@ -35,6 +35,7 @@ import type {
   ExtensionDiagnostics,
   ImportProgress,
   ImportRun,
+  MissingXCaptionSummary,
 } from './types/activity';
 import { downloadWindowsBuilder } from './windowsLauncher';
 
@@ -122,6 +123,13 @@ const EMPTY_DB: DatabaseInfo = {
   lastBackupAt: null,
 };
 
+const EMPTY_MISSING_X: MissingXCaptionSummary = {
+  missingRows: 0,
+  uniquePostsCount: 0,
+  uniquePosts: [],
+  backfillRequested: false,
+};
+
 interface SavedUiPrefs {
   section?: WorkspaceSection;
   sortOrder?: 'newest' | 'oldest';
@@ -200,6 +208,8 @@ export default function App() {
   const [desktopPrefs, setDesktopPrefs] = useState<DesktopPrefs>(DEFAULT_DESKTOP_PREFS);
   const [diagnostics, setDiagnostics] = useState<ExtensionDiagnostics>(EMPTY_DIAGNOSTICS);
   const [dbInfo, setDbInfo] = useState<DatabaseInfo>(EMPTY_DB);
+  const [missingXSummary, setMissingXSummary] =
+    useState<MissingXCaptionSummary>(EMPTY_MISSING_X);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   const openContextMenu = useCallback((x: number, y: number, items: ContextMenuItem[]) => {
@@ -256,16 +266,18 @@ export default function App() {
   }, [section, filter.sortOrder, compactSidebar, viewOptions]);
 
   const refreshAll = useCallback(async () => {
-    const [nextStats, recentPage, runs, detected, cfg, diag, db, dPrefs] = await Promise.all([
-      desktopBridge.getStats(),
-      desktopBridge.queryActivities({ ...DEFAULT_FILTER, pageSize: 8 }),
-      desktopBridge.getImportRuns(),
-      desktopBridge.detectBrowsers(),
-      desktopBridge.getBridgeConfig(),
-      desktopBridge.getExtensionDiagnostics(),
-      desktopBridge.getDatabaseInfo(),
-      desktopBridge.getDesktopPrefs(),
-    ]);
+    const [nextStats, recentPage, runs, detected, cfg, diag, db, dPrefs, missingX] =
+      await Promise.all([
+        desktopBridge.getStats(),
+        desktopBridge.queryActivities({ ...DEFAULT_FILTER, pageSize: 8 }),
+        desktopBridge.getImportRuns(),
+        desktopBridge.detectBrowsers(),
+        desktopBridge.getBridgeConfig(),
+        desktopBridge.getExtensionDiagnostics(),
+        desktopBridge.getDatabaseInfo(),
+        desktopBridge.getDesktopPrefs(),
+        desktopBridge.getMissingXCaptionSummary(),
+      ]);
     setStats(nextStats);
     setRecentActivities(recentPage.items);
     setImportRuns(runs);
@@ -274,6 +286,7 @@ export default function App() {
     setDiagnostics(diag);
     setDbInfo(db);
     setDesktopPrefs(dPrefs);
+    setMissingXSummary(missingX);
   }, []);
 
   const refreshActivities = useCallback(async (activeFilter: ActivityFilter) => {
@@ -583,6 +596,8 @@ export default function App() {
                     browsers={browsers}
                     bridgeConfig={bridgeConfig}
                     diagnostics={diagnostics}
+                    missingXSummary={missingXSummary}
+                    onMissingXSummaryChange={setMissingXSummary}
                     onRefresh={refreshAll}
                     onUpdateBridgeConfig={handleUpdateBridgeConfig}
                     onRotateSecret={handleRotateSecret}

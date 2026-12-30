@@ -1,7 +1,9 @@
 import { zipSync, strToU8 } from 'fflate';
 import {
+  applyXCaptionUpdatesInMemory,
   computeActivityStats,
   deduplicateActivities,
+  extractMissingXCaptionSummary,
   filterAndPaginateActivities,
   serializeActivitiesToCsv,
   serializeActivitiesToJson,
@@ -15,10 +17,13 @@ import type {
   ActivityStats,
   BridgeConfig,
   BrowserInfo,
+  CaptionBackfillResult,
   DatabaseInfo,
   DesktopPrefs,
   ExtensionDiagnostics,
   ImportRun,
+  MissingXCaptionSummary,
+  XCaptionUpdate,
 } from '../types/activity';
 
 const IDB_NAME = 'xal_web_preview_db';
@@ -347,6 +352,96 @@ export async function webDeleteActivities(ids: string[]): Promise<number> {
     tx.oncomplete = () => resolve(ids.length);
     tx.onerror = () => reject(tx.error);
   });
+}
+
+export async function webGetMissingXCaptionSummary(): Promise<MissingXCaptionSummary> {
+  await ensureWebSeeded();
+  const [events, requested] = await Promise.all([
+    getAllFromStore<ActivityEvent>(STORE_ACTIVITIES),
+    getMeta<boolean>('x_caption_backfill_requested'),
+  ]);
+  const summary = extractMissingXCaptionSummary(events, 50, Boolean(requested));
+  return {
+    ...summary,
+    backfillStatus: {
+      state: summary.backfillRequested ? 'queued' : 'idle',
+      message: summary.backfillRequested
+        ? `Waiting for Memor Sight to process ${summary.uniquePostsCount} unique post(s) (${summary.missingRows} row(s))...`
+        : '',
+      checkedPosts: 0,
+      totalPosts: summary.uniquePostsCount,
+      resolvedPosts: 0,
+      updatedRows: 0,
+      skippedPosts: 0,
+      extensionVersion: null,
+      lastExtensionPollAt: null,
+      updatedAt: null,
+      error: null,
+    },
+  };
+}
+
+export async function webRequestXCaptionBackfill(): Promise<MissingXCaptionSummary> {
+  await ensureWebSeeded();
+  const events = await getAllFromStore<ActivityEvent>(STORE_ACTIVITIES);
+  const summary = extractMissingXCaptionSummary(events, 50, false);
+  const nextRequested = summary.uniquePostsCount > 0;
+  await setMeta('x_caption_backfill_requested', nextRequested);
+  return {
+    ...summary,
+    backfillRequested: nextRequested,
+    backfillStatus: {
+      state: nextRequested ? 'queued' : 'idle',
+      message: nextRequested
+        ? `Waiting for Memor Sight to process ${summary.uniquePostsCount} unique post(s) (${summary.missingRows} row(s))...`
+        : '',
+      checkedPosts: 0,
+      totalPosts: summary.uniquePostsCount,
+      resolvedPosts: 0,
+      updatedRows: 0,
+      skippedPosts: 0,
+      extensionVersion: null,
+      lastExtensionPollAt: null,
+      updatedAt: new Date().toISOString(),
+      error: null,
+    },
+  };
+}
+
+export async function webClearXCaptionBackfillRequest(): Promise<void> {
+  await setMeta('x_caption_backfill_requested', false);
+}
+
+export async function webApplyXCaptionUpdates(
+  updates: XCaptionUpdate[]
+): Promise<CaptionBackfillResult> {
+  await ensureWebSeeded();
+  const events = await getAllFromStore<ActivityEvent>(STORE_ACTIVITIES);
+  const applied = applyXCaptionUpdatesInMemory(events, updates);
+  if (applied.updatedEvents.length > 0) {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_ACTIVITIES, 'readwrite');
+      const store = tx.objectStore(STORE_ACTIVITIES);
+      for (const ev of applied.updatedEvents) {
+        store.put(ev);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+  const latest = await getAllFromStore<ActivityEvent>(STORE_ACTIVITIES);
+  const remaining = extractMissingXCaptionSummary(latest, 0, false);
+  if (remaining.uniquePostsCount === 0) {
+    await setMeta('x_caption_backfill_requested', false);
+  }
+  return {
+    updatedRows: applied.updatedRows,
+    matchedPosts: applied.matchedPosts,
+    skippedPosts: applied.skippedPosts,
+    missingRows: remaining.missingRows,
+    uniquePostsCount: remaining.uniquePostsCount,
+  };
 }
 
 export async function webImportFiles(

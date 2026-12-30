@@ -220,6 +220,204 @@ export function parseRawMeta(rawMeta: string | null | undefined): {
   }
 }
 
+const X_BACKFILL_EVENT_TYPES = new Set([
+  'like',
+  'unlike',
+  'bookmark',
+  'unbookmark',
+  'comment',
+]);
+
+const LEGACY_PLACEHOLDER_CAPTIONS = new Set([
+  'no post text captured.',
+  'no post text recorded in source.',
+]);
+
+const LEGACY_MEDIA_PLACEHOLDER_RE =
+  /^\[media\](?:\s*(?:@[a-z0-9_]{1,30}|image|photo|video|gif|embedded video|avatar|profile picture|画像|写真|動画))?$/i;
+
+const CHROME_ONLY_CAPTION_RE =
+  /^(?:[\s∅⊘•·]*(?:translated from [\p{L}\s()/-]{2,40}|auto[- ]translated(?:\s+from\s+[\p{L}\s()/-]{2,40})?|translated by grok)(?:\s*(?:show original|view original|see original|rate this translation))?|show original|view original|see original|translate post|see translation|rate this translation)$/iu;
+
+export function stripXTranslationChrome(text: string): string {
+  return text
+    .replace(
+      /^[\s∅⊘•·]*(?:auto[- ]translated|translated from [\p{L}\s()/-]{2,40})\s*(?:[•·|]\s*)?(?:show original|view original|see original|rate this translation|translated by grok)\s*/iu,
+      ''
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isMissingOrPlaceholderXCaption(text: string | null | undefined): boolean {
+  if (text === null || text === undefined) return true;
+  const trimmed = stripXTranslationChrome(String(text));
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  if (LEGACY_PLACEHOLDER_CAPTIONS.has(lower)) return true;
+  if (LEGACY_MEDIA_PLACEHOLDER_RE.test(trimmed)) return true;
+  if (CHROME_ONLY_CAPTION_RE.test(trimmed)) return true;
+  return false;
+}
+
+export function extractXStatusIdFromUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const match = /\/status\/(\d+)/i.exec(url);
+  return match ? match[1] : null;
+}
+
+function extractXHandleFromUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const match = /^https?:\/\/(?:www\.)?(?:x|twitter)\.com\/([A-Za-z0-9_]{1,30})(?:\/|$|\?)/i.exec(
+    url.trim()
+  );
+  if (!match) return null;
+  const handle = match[1];
+  if (['i', 'intent', 'home', 'search'].includes(handle.toLowerCase())) return null;
+  return handle;
+}
+
+export function normalizeXPostUrl(
+  postId: string | null | undefined,
+  postUrl: string | null | undefined,
+  authorHandle?: string | null
+): string | null {
+  const id = (postId && /^\d+$/.test(postId.trim()) ? postId.trim() : null) ?? extractXStatusIdFromUrl(postUrl);
+  if (id) {
+    const handle =
+      extractXHandleFromUrl(postUrl) ||
+      (authorHandle ? authorHandle.trim().replace(/^@/, '') : '') ||
+      '';
+    if (handle && !['i', 'intent'].includes(handle.toLowerCase())) {
+      return `https://x.com/${handle}/status/${id}`;
+    }
+    return `https://x.com/i/status/${id}`;
+  }
+  if (postUrl && /^https?:\/\/(?:www\.)?(?:x|twitter)\.com\//i.test(postUrl.trim())) {
+    return postUrl
+      .trim()
+      .replace(/^http:\/\//i, 'https://')
+      .replace(/^https:\/\/(?:www\.)?twitter\.com\//i, 'https://x.com/')
+      .replace(/\/(?:photo|video)\/\d+.*$/i, '')
+      .split('?')[0]
+      .split('#')[0];
+  }
+  return null;
+}
+
+function isEligibleXCaptionRow(ev: ActivityEvent): boolean {
+  const platform = (ev.platform ?? 'x').trim().toLowerCase() || 'x';
+  if (platform !== 'x') return false;
+  if (!X_BACKFILL_EVENT_TYPES.has(ev.eventType)) return false;
+  return Boolean(normalizeXPostUrl(ev.postId, ev.postUrl, ev.postAuthorHandle));
+}
+
+export function extractMissingXCaptionSummary(
+  events: ActivityEvent[],
+  limit = 50,
+  backfillRequested = false
+): {
+  missingRows: number;
+  uniquePostsCount: number;
+  uniquePosts: Array<{ postId: string | null; postUrl: string; rowCount: number }>;
+  backfillRequested: boolean;
+} {
+  let missingRows = 0;
+  const groups = new Map<string, { postId: string | null; postUrl: string; rowCount: number }>();
+
+  for (const ev of events) {
+    if (!isEligibleXCaptionRow(ev)) continue;
+    if (!isMissingOrPlaceholderXCaption(ev.postText)) continue;
+
+    const postId =
+      (ev.postId && /^\d+$/.test(ev.postId.trim()) ? ev.postId.trim() : null) ??
+      extractXStatusIdFromUrl(ev.postUrl);
+    const postUrl = normalizeXPostUrl(postId, ev.postUrl, ev.postAuthorHandle);
+    if (!postUrl) continue;
+
+    missingRows++;
+    const key = postId ? `id:${postId}` : `url:${postUrl.toLowerCase()}`;
+    const prev = groups.get(key);
+    if (prev) {
+      prev.rowCount++;
+      if (prev.postUrl.includes('/i/status/') && !postUrl.includes('/i/status/')) {
+        prev.postUrl = postUrl;
+      }
+    } else {
+      groups.set(key, { postId: postId ?? null, postUrl, rowCount: 1 });
+    }
+  }
+
+  const allTargets = Array.from(groups.values());
+  return {
+    missingRows,
+    uniquePostsCount: allTargets.length,
+    uniquePosts: allTargets.slice(0, Math.max(0, limit)),
+    backfillRequested,
+  };
+}
+
+export function applyXCaptionUpdatesInMemory(
+  events: ActivityEvent[],
+  updates: Array<{ postId: string | null; postUrl: string | null; postText: string }>
+): {
+  updatedEvents: ActivityEvent[];
+  updatedRows: number;
+  matchedPosts: number;
+  skippedPosts: number;
+} {
+  const byId = new Map<string, string>();
+  const byUrl = new Map<string, string>();
+  let skippedPosts = 0;
+
+  for (const u of updates) {
+    const cleaned = stripXTranslationChrome(u.postText ?? '');
+    if (isMissingOrPlaceholderXCaption(cleaned)) {
+      skippedPosts++;
+      continue;
+    }
+    const id =
+      (u.postId && /^\d+$/.test(u.postId.trim()) ? u.postId.trim() : null) ??
+      extractXStatusIdFromUrl(u.postUrl);
+    const normUrl = normalizeXPostUrl(id, u.postUrl);
+    if (!id && !normUrl) {
+      skippedPosts++;
+      continue;
+    }
+    if (id && !byId.has(id)) byId.set(id, cleaned);
+    if (normUrl && !byUrl.has(normUrl.toLowerCase())) byUrl.set(normUrl.toLowerCase(), cleaned);
+  }
+
+  const matchedKeys = new Set<string>();
+  const updatedEvents: ActivityEvent[] = [];
+
+  for (const ev of events) {
+    if (!isEligibleXCaptionRow(ev)) continue;
+    if (!isMissingOrPlaceholderXCaption(ev.postText)) continue;
+
+    const id =
+      (ev.postId && /^\d+$/.test(ev.postId.trim()) ? ev.postId.trim() : null) ??
+      extractXStatusIdFromUrl(ev.postUrl);
+    const normUrl = normalizeXPostUrl(id, ev.postUrl, ev.postAuthorHandle);
+    const replacement =
+      (id ? byId.get(id) : undefined) ?? (normUrl ? byUrl.get(normUrl.toLowerCase()) : undefined);
+    if (!replacement) continue;
+
+    matchedKeys.add(id ? `id:${id}` : `url:${normUrl!.toLowerCase()}`);
+    updatedEvents.push({
+      ...ev,
+      postText: replacement,
+    });
+  }
+
+  return {
+    updatedEvents,
+    updatedRows: updatedEvents.length,
+    matchedPosts: matchedKeys.size,
+    skippedPosts,
+  };
+}
+
 export function deduplicateActivities(
   existing: ActivityEvent[],
   incoming: ActivityEvent[]

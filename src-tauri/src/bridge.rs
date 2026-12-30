@@ -1,5 +1,7 @@
 use crate::db::Database;
-use crate::models::{ActivityEvent, BridgeConfig, BridgeConfigPatch};
+use crate::models::{
+    ActivityEvent, BridgeConfig, BridgeConfigPatch, CaptionBackfillStatus, XCaptionUpdate,
+};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -19,6 +21,7 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 struct BatchSyncPayload {
     browser: Option<String>,
     extension_id: Option<String>,
+    extension_version: Option<String>,
     pending_total_before_batch: Option<i64>,
     events: Vec<ActivityEvent>,
 }
@@ -31,6 +34,30 @@ struct QueueStatusPayload {
     pending_count: i64,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptionUpdatePayload {
+    #[serde(default)]
+    updates: Vec<XCaptionUpdate>,
+    #[serde(default)]
+    clear_request: bool,
+    extension_version: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptionStatusPayload {
+    state: Option<String>,
+    message: Option<String>,
+    checked_posts: Option<i64>,
+    total_posts: Option<i64>,
+    resolved_posts: Option<i64>,
+    updated_rows: Option<i64>,
+    skipped_posts: Option<i64>,
+    extension_version: Option<String>,
+    error: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BatchSyncResponse {
@@ -38,6 +65,7 @@ struct BatchSyncResponse {
     duplicate_ids: Vec<String>,
     rejected: usize,
     server_time: String,
+    backfill_requested: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -60,6 +88,8 @@ pub struct BridgeState {
     extension_dir: PathBuf,
     pub config: Mutex<BridgeConfig>,
     pub listening: Arc<AtomicBool>,
+    pub backfill_requested: Arc<AtomicBool>,
+    pub backfill_status: Mutex<CaptionBackfillStatus>,
     pub last_bind_error: Mutex<Option<String>>,
     runtime: Mutex<Option<ListenerHandle>>,
 }
@@ -100,9 +130,59 @@ impl BridgeState {
             extension_dir,
             config: Mutex::new(cfg),
             listening: Arc::new(AtomicBool::new(false)),
+            backfill_requested: Arc::new(AtomicBool::new(false)),
+            backfill_status: Mutex::new(CaptionBackfillStatus::default()),
             last_bind_error: Mutex::new(None),
             runtime: Mutex::new(None),
         })
+    }
+
+    pub fn get_backfill_status(&self) -> CaptionBackfillStatus {
+        self.backfill_status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn record_extension_heartbeat(&self, version: Option<&str>) {
+        let now = chrono::Utc::now().to_rfc3339();
+        if let Ok(mut st) = self.backfill_status.lock() {
+            st.last_extension_poll_at = Some(now);
+            if let Some(v) = version.map(str::trim).filter(|s| !s.is_empty()) {
+                st.extension_version = Some(v.chars().take(32).collect());
+            }
+        }
+    }
+
+    pub fn set_backfill_queued(&self, total_posts: i64, missing_rows: i64) {
+        self.backfill_requested.store(true, Ordering::SeqCst);
+        let now = chrono::Utc::now().to_rfc3339();
+        if let Ok(mut st) = self.backfill_status.lock() {
+            st.state = "queued".to_string();
+            st.message = format!(
+                "Waiting for Memor Sight to process {total_posts} unique post(s) ({missing_rows} row(s))..."
+            );
+            st.checked_posts = 0;
+            st.total_posts = total_posts;
+            st.resolved_posts = 0;
+            st.updated_rows = 0;
+            st.skipped_posts = 0;
+            st.error = None;
+            st.updated_at = Some(now);
+        }
+    }
+
+    pub fn clear_backfill_request(&self) {
+        self.backfill_requested.store(false, Ordering::SeqCst);
+        let now = chrono::Utc::now().to_rfc3339();
+        if let Ok(mut st) = self.backfill_status.lock() {
+            if st.state == "queued" {
+                st.state = "idle".to_string();
+                st.message = String::new();
+                st.error = None;
+                st.updated_at = Some(now);
+            }
+        }
     }
 
     pub fn get_config(&self) -> BridgeConfig {
@@ -335,6 +415,8 @@ fn run_bridge_loop(
 
         let mut resp = match (method, path) {
             (Method::Get, "/api/v1/health") => {
+                let ext_ver = parse_query_string(query, "v");
+                bridge.record_extension_heartbeat(ext_ver.as_deref());
                 if let Some(reported_pending) = parse_query_i64(query, "pendingCount") {
                     let _ = db.update_pending_count(reported_pending, None, None);
                     let _ = app.emit("activities_updated", true);
@@ -346,10 +428,118 @@ fn run_bridge_loop(
                     "ok": true,
                     "schemaVersion": 1,
                     "lastSyncAt": last_sync,
-                    "pendingCount": pending
+                    "pendingCount": pending,
+                    "backfillRequested": bridge.backfill_requested.load(Ordering::SeqCst)
                 })
                 .to_string();
                 json_response(200, &body)
+            }
+            (Method::Get, "/api/v1/captions/missing") => {
+                let ext_ver = parse_query_string(query, "v");
+                bridge.record_extension_heartbeat(ext_ver.as_deref());
+                let limit = parse_query_i64(query, "limit").unwrap_or(50).clamp(1, 200) as usize;
+                let requested = bridge.backfill_requested.load(Ordering::SeqCst);
+                match db.list_missing_x_caption_targets(limit, requested) {
+                    Ok(mut summary) => {
+                        summary.backfill_status = bridge.get_backfill_status();
+                        json_response(
+                            200,
+                            &serde_json::to_string(&summary).unwrap_or_default(),
+                        )
+                    }
+                    Err(e) => json_response(
+                        500,
+                        &serde_json::json!({ "error": e }).to_string(),
+                    ),
+                }
+            }
+            (Method::Post, "/api/v1/captions/status") => {
+                let mut body = String::new();
+                let _ = request
+                    .as_reader()
+                    .take(32 * 1024)
+                    .read_to_string(&mut body);
+                match serde_json::from_str::<CaptionStatusPayload>(&body) {
+                    Ok(payload) => {
+                        bridge.record_extension_heartbeat(payload.extension_version.as_deref());
+                        let now = chrono::Utc::now().to_rfc3339();
+                        if let Ok(mut st) = bridge.backfill_status.lock() {
+                            if let Some(state_str) = payload.state {
+                                st.state = state_str;
+                            }
+                            if let Some(msg) = payload.message {
+                                st.message = msg;
+                            }
+                            if let Some(v) = payload.checked_posts {
+                                st.checked_posts = v;
+                            }
+                            if let Some(v) = payload.total_posts {
+                                st.total_posts = v;
+                            }
+                            if let Some(v) = payload.resolved_posts {
+                                st.resolved_posts = v;
+                            }
+                            if let Some(v) = payload.updated_rows {
+                                st.updated_rows = v;
+                            }
+                            if let Some(v) = payload.skipped_posts {
+                                st.skipped_posts = v;
+                            }
+                            st.error = payload.error;
+                            st.updated_at = Some(now);
+                        }
+                        let _ = app.emit("activities_updated", true);
+                        json_response(200, "{\"ok\":true}")
+                    }
+                    Err(e) => json_response(
+                        400,
+                        &serde_json::json!({ "error": format!("Invalid caption status payload: {e}") })
+                            .to_string(),
+                    ),
+                }
+            }
+            (Method::Post, "/api/v1/captions/update") => {
+                let mut body = String::new();
+                let _ = request
+                    .as_reader()
+                    .take(1024 * 1024)
+                    .read_to_string(&mut body);
+                match serde_json::from_str::<CaptionUpdatePayload>(&body) {
+                    Ok(payload) => {
+                        bridge.record_extension_heartbeat(payload.extension_version.as_deref());
+                        if payload.updates.len() > 200 {
+                            json_response(400, "{\"error\":\"Caption update limit exceeded (max 200)\"}")
+                        } else {
+                            if payload.clear_request {
+                                bridge.backfill_requested.store(false, Ordering::SeqCst);
+                            }
+                            let requested = bridge.backfill_requested.load(Ordering::SeqCst);
+                            match db.apply_x_caption_updates(&payload.updates, requested) {
+                                Ok(result) => {
+                                    if result.unique_posts_count == 0 {
+                                        bridge.backfill_requested.store(false, Ordering::SeqCst);
+                                    }
+                                    if result.updated_rows > 0 || payload.clear_request || result.unique_posts_count == 0 {
+                                        let _ = app.emit("activities_updated", true);
+                                    }
+                                    json_response(
+                                        200,
+                                        &serde_json::to_string(&result).unwrap_or_default(),
+                                    )
+                                }
+                                Err(e) => json_response(
+                                    500,
+                                    &serde_json::json!({ "error": e }).to_string(),
+                                ),
+                            }
+                        }
+                    }
+                    Err(e) => json_response(
+                        400,
+                        &serde_json::json!({ "error": format!("Invalid caption update payload: {e}") })
+                            .to_string(),
+                    ),
+                }
             }
             (Method::Post, "/api/v1/events/batch") => {
                 let mut body = String::new();
@@ -359,6 +549,7 @@ fn run_bridge_loop(
                     .read_to_string(&mut body);
                 match serde_json::from_str::<BatchSyncPayload>(&body) {
                     Ok(payload) => {
+                        bridge.record_extension_heartbeat(payload.extension_version.as_deref());
                         if payload.events.len() > 250 {
                             json_response(400, "{\"error\":\"Batch limit exceeded (max 250)\"}")
                         } else {
@@ -389,6 +580,9 @@ fn run_bridge_loop(
                                         duplicate_ids,
                                         rejected: 0,
                                         server_time: chrono::Utc::now().to_rfc3339(),
+                                        backfill_requested: bridge
+                                            .backfill_requested
+                                            .load(Ordering::SeqCst),
                                     };
                                     json_response(
                                         200,
@@ -436,16 +630,27 @@ fn run_bridge_loop(
             (Method::Post, "/api/v1/diagnostics") => {
                 let mut body = String::new();
                 let _ = request.as_reader().take(64 * 1024).read_to_string(&mut body);
+                let mut ext_ver: Option<String> = None;
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+                    ext_ver = val
+                        .get("extensionVersion")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
                     if let Some(pending) = val.get("pendingCount").and_then(|v| v.as_i64()) {
                         let browser = val.get("browser").and_then(|v| v.as_str());
                         let ext_id = val.get("extensionId").and_then(|v| v.as_str());
                         let _ = db.update_pending_count(pending.max(0), browser, ext_id);
                     }
                 }
+                bridge.record_extension_heartbeat(ext_ver.as_deref());
                 let _ = db.update_diagnostics(&body);
                 let _ = app.emit("activities_updated", true);
-                json_response(200, "{\"ok\":true}")
+                let out = serde_json::json!({
+                    "ok": true,
+                    "backfillRequested": bridge.backfill_requested.load(Ordering::SeqCst)
+                })
+                .to_string();
+                json_response(200, &out)
             }
             _ => json_response(404, "{\"error\":\"Not found\"}"),
         };
@@ -456,15 +661,19 @@ fn run_bridge_loop(
     bridge.listening.store(false, Ordering::SeqCst);
 }
 
-fn parse_query_i64(query: &str, key: &str) -> Option<i64> {
+fn parse_query_string(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
-            if k == key {
-                return v.parse::<i64>().ok();
+            if k == key && !v.is_empty() {
+                return Some(v.to_string());
             }
         }
     }
     None
+}
+
+fn parse_query_i64(query: &str, key: &str) -> Option<i64> {
+    parse_query_string(query, key).and_then(|v| v.parse::<i64>().ok())
 }
 
 fn generate_secret_hex() -> String {

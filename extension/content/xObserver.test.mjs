@@ -404,3 +404,131 @@ test('xObserver.js tracks YouTube dislikes, subscriptions, video title, and comm
   assert.equal(sentMessages[1].event.postText, 'Great explanation of WAL checkpoints');
 });
 
+test('xObserver.js answers XAL_EXTRACT_CAPTIONS_FOR_IDS and XAL_EXTRACT_CAPTION_FOR_POST using caption extractor', () => {
+  const source = fs.readFileSync(observerPath, 'utf8');
+  let runtimeListener = null;
+
+  class MockElement {
+    constructor(attrs = {}, textContent = '') {
+      this.attrs = { ...attrs };
+      this.textContent = textContent;
+      this._queryMap = new Map();
+      this._closestMap = new Map();
+    }
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+    }
+    closest(selector) {
+      return this._closestMap.get(selector) ?? null;
+    }
+    querySelector(selector) {
+      const val = this._queryMap.get(selector);
+      if (Array.isArray(val)) return val[0] ?? null;
+      return val ?? null;
+    }
+    querySelectorAll(selector) {
+      const val = this._queryMap.get(selector);
+      if (Array.isArray(val)) return val;
+      return val ? [val] : [];
+    }
+  }
+
+  const artValid = new MockElement({ 'data-testid': 'tweet' });
+  artValid._queryMap.set('a[href*="/status/"]', [new MockElement({ href: '/alice/status/20001' })]);
+  artValid._queryMap.set('[data-testid="tweetText"]', [
+    new MockElement({}, 'Translated from Japanese Show original Mermaid illustration'),
+  ]);
+
+  const artPlaceholder = new MockElement({ 'data-testid': 'tweet' });
+  artPlaceholder._queryMap.set('a[href*="/status/"]', [new MockElement({ href: '/bob/status/20002' })]);
+  artPlaceholder._queryMap.set('[data-testid="tweetText"]', [new MockElement({}, '[Media] @bob')]);
+
+  const sandbox = {
+    Element: MockElement,
+    MutationObserver: class { observe() {} disconnect() {} },
+    navigator: { userAgent: 'Mozilla/5.0 Chrome/128.0.0.0' },
+    window: {
+      location: { hostname: 'x.com', pathname: '/home', href: 'https://x.com/home', origin: 'https://x.com' },
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+    },
+    document: {
+      title: 'Home / X',
+      addEventListener() {},
+      querySelector() {
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === 'article[data-testid="tweet"], article, [role="article"]') {
+          return [artValid, artPlaceholder];
+        }
+        return [];
+      },
+    },
+    chrome: {
+      runtime: {
+        id: 'test-ext',
+        onMessage: {
+          addListener(fn) {
+            runtimeListener = fn;
+          },
+          removeListener() {},
+        },
+        sendMessage() {
+          return Promise.resolve({ ok: true });
+        },
+      },
+    },
+    crypto: globalThis.crypto,
+    Date,
+    Math,
+    WeakMap,
+    WeakSet,
+    Map,
+    Set,
+    JSON,
+  };
+
+  vm.runInNewContext(source, sandbox);
+  assert.equal(typeof runtimeListener, 'function');
+
+  let batchResp = null;
+  runtimeListener(
+    { type: 'XAL_EXTRACT_CAPTIONS_FOR_IDS', postIds: ['20001', '20002'] },
+    {},
+    (res) => {
+      batchResp = res;
+    }
+  );
+  assert.equal(batchResp.found.length, 1);
+  assert.equal(batchResp.found[0].postId, '20001');
+  assert.equal(batchResp.found[0].postText, 'Mermaid illustration');
+
+  let singleResp = null;
+  runtimeListener(
+    { type: 'XAL_EXTRACT_CAPTION_FOR_POST', postId: '20001' },
+    {},
+    (res) => {
+      singleResp = res;
+    }
+  );
+  assert.equal(singleResp.found.postId, '20001');
+  assert.equal(singleResp.found.postText, 'Mermaid illustration');
+
+  // Document-title fallback on a status page with no rendered article caption
+  sandbox.window.location.pathname = '/carol/status/20003';
+  sandbox.document.title = 'Carol on X: "Caption from title https://t.co/xyz" / X';
+  let fallbackResp = null;
+  runtimeListener(
+    { type: 'XAL_EXTRACT_CAPTION_FOR_POST', postId: '20003' },
+    {},
+    (res) => {
+      fallbackResp = res;
+    }
+  );
+  assert.equal(fallbackResp.found.postId, '20003');
+  assert.equal(fallbackResp.found.postText, 'Caption from title');
+});
+
+

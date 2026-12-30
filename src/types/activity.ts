@@ -171,3 +171,46 @@ export interface DatabaseInfo {
   journalMode: string;
   lastBackupAt: string | null;
 }
+
+export interface MissingXPostTarget {
+  postId: string | null;
+  postUrl: string;
+  rowCount: number;
+}
+
+export interface CaptionBackfillStatus {
+  state: 'idle' | 'queued' | 'running' | 'completed' | 'error';
+  message: string;
+  checkedPosts: number;
+  totalPosts: number;
+  resolvedPosts: number;
+  updatedRows: number;
+  skippedPosts: number;
+  extensionVersion: string | null;
+  lastExtensionPollAt: string | null;
+  updatedAt: string | null;
+  error: string | null;
+}
+
+export interface MissingXCaptionSummary {
+  missingRows: number;
+  uniquePostsCount: number;
+  uniquePosts: MissingXPostTarget[];
+  backfillRequested: boolean;
+  backfillStatus?: CaptionBackfillStatus;
+}
+
+export interface XCaptionUpdate {
+  postId: string | null;
+  postUrl: string | null;
+  postText: string;
+}
+
+export interface CaptionBackfillResult {
+  updatedRows: number;
+  matchedPosts: number;
+  skippedPosts: number;
+  missingRows: number;
+  uniquePostsCount: number;
+}
+

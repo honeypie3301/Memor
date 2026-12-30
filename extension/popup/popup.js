@@ -7,6 +7,7 @@ const secretInput = document.getElementById('secretInput');
 const saveBtn = document.getElementById('saveBtn');
 const syncBtn = document.getElementById('syncBtn');
 const scanBtn = document.getElementById('scanBtn');
+const backfillBtn = document.getElementById('backfillBtn');
 const noticeBox = document.getElementById('noticeBox');
 
 function formatDate(iso) {
@@ -20,7 +21,8 @@ async function refreshStatus() {
   const status = await chrome.runtime.sendMessage({ type: 'XAL_GET_STATUS' });
   if (!status) return;
 
-  browserTag.textContent = status.browser || 'chromium';
+  const version = status.extensionVersion || '1.0.3';
+  browserTag.textContent = `${status.browser || 'chromium'} · v${version}`;
   statusVal.textContent =
     status.lastSyncStatus === 'connected'
       ? 'Connected'
@@ -33,9 +35,13 @@ async function refreshStatus() {
   if (status.hasSecret && !secretInput.value) {
     secretInput.placeholder = 'Configured (enter new secret to replace)';
   }
-  noticeBox.textContent = status.lastError
-    ? `${status.lastError} | ID: ${status.extensionId}`
-    : `Extension ID: ${status.extensionId}`;
+  if (status.lastError) {
+    noticeBox.textContent = `${status.lastError} | ID: ${status.extensionId}`;
+  } else if (status.lastBackfillStatus?.message) {
+    noticeBox.textContent = `${status.lastBackfillStatus.message} | v${version}`;
+  } else {
+    noticeBox.textContent = `Extension ID: ${status.extensionId} | v${version}`;
+  }
 }
 
 saveBtn.addEventListener('click', async () => {
@@ -81,6 +87,28 @@ scanBtn.addEventListener('click', async () => {
   } finally {
     scanBtn.disabled = false;
     scanBtn.textContent = 'Scan Open Likes';
+  }
+});
+
+backfillBtn.addEventListener('click', async () => {
+  backfillBtn.disabled = true;
+  backfillBtn.textContent = 'Updating...';
+  noticeBox.textContent = 'Checking missing X captions via Memor Sight...';
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'XAL_UPDATE_MISSING_X_CAPTIONS' });
+    await refreshStatus();
+    if (res?.ok) {
+      if (res.missingRows === 0 && res.updatedRows === 0) {
+        noticeBox.textContent = 'No missing X captions found.';
+      } else {
+        noticeBox.textContent = `Updated ${res.updatedRows} row(s) across ${res.resolvedPosts} post(s). ${res.remainingPosts} post(s) remaining.`;
+      }
+    } else if (res?.error) {
+      noticeBox.textContent = res.error;
+    }
+  } finally {
+    backfillBtn.disabled = false;
+    backfillBtn.textContent = 'Update Missing X Captions';
   }
 });
 

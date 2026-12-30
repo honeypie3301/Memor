@@ -6,6 +6,8 @@ import {
   classifyYouTubeControlState,
   extractReadableText,
   isChromeOnlyCaptionText,
+  isMissingOrPlaceholderXCaption,
+  normalizeXPostUrl,
   stripTranslationChrome,
   resolveTransitionEventType,
   parseStatusUrl,
@@ -152,4 +154,15 @@ test('parseStatusUrl, Bluesky/YouTube URLs, and detectBrowserName work accuratel
     '娘を愛する人魚のお母さん 🧜‍♀️'
   );
   assert.equal(parseXDocumentCaption('Home / X', 'Log in to X to see more'), '');
+
+  assert.equal(isMissingOrPlaceholderXCaption('[Media] @alice'), true);
+  assert.equal(isMissingOrPlaceholderXCaption('[Media] Photo'), true);
+  assert.equal(isMissingOrPlaceholderXCaption('No post text captured.'), true);
+  assert.equal(isMissingOrPlaceholderXCaption('Translated from Japanese'), true);
+  assert.equal(isMissingOrPlaceholderXCaption('[Media] Sunset over Tokyo'), false);
+  assert.equal(
+    normalizeXPostUrl('1899999999999', 'https://twitter.com/rustlang/status/1899999999999/photo/1', null),
+    'https://x.com/rustlang/status/1899999999999'
+  );
+  assert.equal(normalizeXPostUrl('1899999999999', null, null), 'https://x.com/i/status/1899999999999');
 });

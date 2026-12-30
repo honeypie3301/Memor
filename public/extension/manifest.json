@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Memor Sight",
-  "version": "1.0.1",
+  "version": "1.0.3",
   "description": "Local-first extension that observes verified social activity across X, Bluesky, and YouTube and syncs to Memor.",
   "icons": {
     "16": "icons/icon16.png",

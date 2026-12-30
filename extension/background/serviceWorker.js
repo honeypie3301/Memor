@@ -5,20 +5,33 @@ import {
   getPendingBatch,
   getPendingCount,
 } from '../storage/queue.js';
-import { detectBrowserName, isSupportedPlatformUrl } from '../content/observerLogic.js';
+import {
+  detectBrowserName,
+  isMissingOrPlaceholderXCaption,
+  isSupportedPlatformUrl,
+  normalizeXPostUrl,
+  stripTranslationChrome,
+} from '../content/observerLogic.js';
 import { executeSyncCycle } from './syncLogic.js';
 
 const SYNC_ALARM_NAME = 'xal_periodic_sync';
 const DEFAULT_PORT = 47832;
+const BACKFILL_TEMP_TAB_LIMIT = 15;
 const SUPPORTED_TAB_URLS = [
   'https://x.com/*',
   'https://twitter.com/*',
   'https://bsky.app/*',
   'https://www.youtube.com/*',
 ];
+const X_TAB_URLS = ['https://x.com/*', 'https://twitter.com/*'];
 
 let syncInFlight = false;
 let resyncRequested = false;
+let backfillInFlight = false;
+
+function getExtensionVersion() {
+  return chrome.runtime.getManifest?.()?.version || '1.0.3';
+}
 
 async function readStagedDefaults() {
   try {
@@ -52,6 +65,7 @@ async function getBridgeConfig() {
     lastSyncStatus: 'idle',
     lastError: null,
     selectorDiagnostics: null,
+    lastBackfillStatus: null,
   });
   if (!data.bridgeSecret) {
     const defaults = await readStagedDefaults();
@@ -117,6 +131,7 @@ export async function runSyncCycle() {
         config,
         browser,
         extensionId: chrome.runtime.id,
+        extensionVersion: getExtensionVersion(),
         getPendingBatch,
         getPendingCount,
         acknowledgeEvents,
@@ -128,6 +143,371 @@ export async function runSyncCycle() {
     return lastResult;
   } finally {
     syncInFlight = false;
+    if (lastResult?.ok && lastResult?.backfillRequested && !backfillInFlight) {
+      triggerBackfillInBackground();
+    }
+  }
+}
+
+function triggerBackfillInBackground() {
+  runMissingXCaptionBackfill().catch(async (err) => {
+    const config = await getBridgeConfig().catch(() => null);
+    const errorMsg = err instanceof Error ? err.message : 'Unable to start X caption update.';
+    if (config?.bridgeSecret) {
+      await reportBackfillStatus(config, {
+        state: 'error',
+        message: 'Caption update failed to start.',
+        error: errorMsg,
+      });
+    }
+  });
+}
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function bridgeFetch(config, path, init = {}) {
+  const send = (cfg) =>
+    fetch(`http://127.0.0.1:${cfg.bridgePort}${path}`, {
+      ...init,
+      headers: {
+        ...(init.headers || {}),
+        'X-XAL-Secret': cfg.bridgeSecret,
+      },
+    });
+  let resp = await send(config);
+  if (resp.status === 401) {
+    const refreshed = await refreshConfigFromStagedDefaults().catch(() => null);
+    if (refreshed?.bridgeSecret && refreshed.bridgeSecret !== config.bridgeSecret) {
+      resp = await send(refreshed);
+    }
+  }
+  return resp;
+}
+
+async function waitForTabComplete(tabId, timeoutMs = 15000) {
+  if (!chrome.tabs?.get || !chrome.tabs?.onUpdated) {
+    await wait(2500);
+    return;
+  }
+  try {
+    const existing = await chrome.tabs.get(tabId);
+    if (existing?.status === 'complete') return;
+  } catch {
+    return;
+  }
+  await new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      resolve();
+    };
+    const onUpdated = (updatedId, changeInfo) => {
+      if (updatedId === tabId && changeInfo.status === 'complete') {
+        finish();
+      }
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+  });
+}
+
+async function extractCaptionFromTempTab(target) {
+  if (!chrome.tabs?.create || !chrome.tabs?.remove || !chrome.tabs?.sendMessage) {
+    return null;
+  }
+  const url = normalizeXPostUrl(target.postId, target.postUrl);
+  if (!url) return null;
+
+  let createdTab = null;
+  try {
+    createdTab = await chrome.tabs.create({ url, active: false });
+    const tabId = createdTab?.id;
+    if (typeof tabId !== 'number') return null;
+
+    await waitForTabComplete(tabId, 10000);
+    await wait(600);
+
+    const deadline = Date.now() + 5500;
+    while (Date.now() < deadline) {
+      if (chrome.scripting?.executeScript) {
+        await chrome.scripting
+          .executeScript({
+            target: { tabId },
+            files: ['content/xObserver.js'],
+          })
+          .catch(() => {});
+      }
+      const resp = await chrome.tabs
+        .sendMessage(tabId, {
+          type: 'XAL_EXTRACT_CAPTION_FOR_POST',
+          postId: target.postId || null,
+        })
+        .catch(() => null);
+      const found = resp?.found;
+      const cleaned = stripTranslationChrome(found?.postText || '');
+      if (cleaned && !isMissingOrPlaceholderXCaption(cleaned)) {
+        return {
+          postId: target.postId || found?.postId || null,
+          postUrl: target.postUrl || found?.postUrl || url,
+          postText: cleaned,
+        };
+      }
+      await wait(500);
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (typeof createdTab?.id === 'number') {
+      await chrome.tabs.remove(createdTab.id).catch(() => {});
+    }
+  }
+}
+
+async function reportBackfillStatus(config, payload) {
+  const statusRecord = {
+    ...payload,
+    extensionVersion: getExtensionVersion(),
+    updatedAt: new Date().toISOString(),
+  };
+  await chrome.storage.local.set({ lastBackfillStatus: statusRecord }).catch(() => {});
+  if (!config?.bridgeSecret) return;
+  try {
+    await bridgeFetch(config, '/api/v1/captions/status', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(statusRecord),
+    });
+  } catch {
+    // Desktop may be offline; status remains stored locally
+  }
+}
+
+async function postCaptionUpdates(config, updates, clearRequest = false) {
+  const resp = await bridgeFetch(config, '/api/v1/captions/update', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      updates,
+      clearRequest,
+      extensionVersion: getExtensionVersion(),
+    }),
+  });
+  if (!resp.ok) {
+    throw new Error(`Desktop bridge returned HTTP ${resp.status}`);
+  }
+  return resp.json();
+}
+
+export async function runMissingXCaptionBackfill() {
+  if (backfillInFlight) {
+    return { ok: false, error: 'Caption update is already running.' };
+  }
+  backfillInFlight = true;
+  let config = null;
+  let totalPosts = 0;
+  let checkedPosts = 0;
+  let resolvedPosts = 0;
+  let updatedRows = 0;
+  let skippedPosts = 0;
+
+  try {
+    config = await getBridgeConfig();
+    if (!config.bridgeSecret) {
+      const error = 'Bridge pairing secret is not configured.';
+      await reportBackfillStatus(config, { state: 'error', message: error, error });
+      return { ok: false, error };
+    }
+
+    await reportBackfillStatus(config, {
+      state: 'running',
+      message: 'Fetching missing X caption targets from Memor...',
+      checkedPosts: 0,
+      totalPosts: 0,
+      resolvedPosts: 0,
+      updatedRows: 0,
+      skippedPosts: 0,
+      error: null,
+    });
+
+    const versionParam = encodeURIComponent(getExtensionVersion());
+    const listResp = await bridgeFetch(config, `/api/v1/captions/missing?limit=50&v=${versionParam}`, {
+      method: 'GET',
+    });
+    if (!listResp.ok) {
+      const error = `Desktop bridge returned HTTP ${listResp.status}`;
+      await reportBackfillStatus(config, { state: 'error', message: error, error });
+      return { ok: false, error };
+    }
+    const summary = await listResp.json();
+    const targets = Array.isArray(summary?.uniquePosts) ? summary.uniquePosts : [];
+    totalPosts = targets.length;
+    if (targets.length === 0) {
+      await postCaptionUpdates(config, [], true).catch(() => {});
+      await reportBackfillStatus(config, {
+        state: 'completed',
+        message: 'No missing X captions found.',
+        checkedPosts: 0,
+        totalPosts: 0,
+        resolvedPosts: 0,
+        updatedRows: 0,
+        skippedPosts: 0,
+        error: null,
+      });
+      return {
+        ok: true,
+        missingRows: 0,
+        resolvedPosts: 0,
+        updatedRows: 0,
+        remainingPosts: 0,
+        skippedPosts: 0,
+      };
+    }
+
+    const resolvedKeys = new Set();
+    const targetKey = (t) => (t.postId ? `id:${t.postId}` : `url:${String(t.postUrl || '').toLowerCase()}`);
+    const idsToCheck = targets.map((t) => t.postId).filter(Boolean);
+
+    await reportBackfillStatus(config, {
+      state: 'running',
+      message: 'Checking open X tabs...',
+      checkedPosts: 0,
+      totalPosts,
+      resolvedPosts: 0,
+      updatedRows: 0,
+      skippedPosts: 0,
+      error: null,
+    });
+
+    // Phase 1: check already-open X tabs first (zero extra tab loads)
+    if (idsToCheck.length > 0 && chrome.tabs?.query && chrome.tabs?.sendMessage) {
+      const openTabs = await chrome.tabs.query({ url: X_TAB_URLS }).catch(() => []);
+      const openUpdates = [];
+      for (const tab of openTabs) {
+        if (typeof tab.id !== 'number') continue;
+        if (chrome.scripting?.executeScript) {
+          await chrome.scripting
+            .executeScript({
+              target: { tabId: tab.id },
+              files: ['content/xObserver.js'],
+            })
+            .catch(() => {});
+        }
+        const scan = await chrome.tabs
+          .sendMessage(tab.id, { type: 'XAL_EXTRACT_CAPTIONS_FOR_IDS', postIds: idsToCheck })
+          .catch(() => null);
+        for (const item of Array.isArray(scan?.found) ? scan.found : []) {
+          const key = targetKey(item);
+          const cleaned = stripTranslationChrome(item?.postText || '');
+          if (!cleaned || isMissingOrPlaceholderXCaption(cleaned) || resolvedKeys.has(key)) continue;
+          resolvedKeys.add(key);
+          openUpdates.push({
+            postId: item.postId || null,
+            postUrl: item.postUrl || null,
+            postText: cleaned,
+          });
+        }
+      }
+      if (openUpdates.length > 0) {
+        const res = await postCaptionUpdates(config, openUpdates, false);
+        updatedRows += Number(res?.updatedRows || 0);
+        resolvedPosts += openUpdates.length;
+        skippedPosts += Number(res?.skippedPosts || 0);
+        checkedPosts += openUpdates.length;
+      }
+    }
+
+    await reportBackfillStatus(config, {
+      state: 'running',
+      message:
+        resolvedPosts > 0
+          ? `Found ${resolvedPosts} caption(s) in open X tabs. Checking remaining posts...`
+          : 'No matching captions in open X tabs. Opening background tabs...',
+      checkedPosts,
+      totalPosts,
+      resolvedPosts,
+      updatedRows,
+      skippedPosts,
+      error: null,
+    });
+
+    // Phase 2: resolve remaining unique posts in background tabs (capped per run)
+    const remainingTargets = targets
+      .filter((t) => !resolvedKeys.has(targetKey(t)))
+      .slice(0, BACKFILL_TEMP_TAB_LIMIT);
+
+    for (const target of remainingTargets) {
+      const found = await extractCaptionFromTempTab(target);
+      checkedPosts += 1;
+      if (found) {
+        resolvedKeys.add(targetKey(target));
+        const res = await postCaptionUpdates(config, [found], false);
+        updatedRows += Number(res?.updatedRows || 0);
+        resolvedPosts += 1;
+        skippedPosts += Number(res?.skippedPosts || 0);
+      } else {
+        skippedPosts += 1;
+      }
+      await reportBackfillStatus(config, {
+        state: 'running',
+        message: `Checked ${checkedPosts}/${totalPosts} post(s) — updated ${updatedRows} row(s).`,
+        checkedPosts,
+        totalPosts,
+        resolvedPosts,
+        updatedRows,
+        skippedPosts,
+        error: null,
+      });
+      await wait(250);
+    }
+
+    const finalRes = await postCaptionUpdates(config, [], true).catch(() => null);
+    const remainingPosts = Number(finalRes?.uniquePostsCount ?? Math.max(0, targets.length - resolvedPosts));
+    const completionMsg =
+      remainingPosts > 0
+        ? `Updated ${updatedRows} row(s) across ${resolvedPosts} post(s) (${skippedPosts} skipped). ${remainingPosts} post(s) still missing — run again to continue.`
+        : `Updated ${updatedRows} row(s) across ${resolvedPosts} post(s). All missing X captions resolved.`;
+
+    await reportBackfillStatus(config, {
+      state: 'completed',
+      message: completionMsg,
+      checkedPosts,
+      totalPosts,
+      resolvedPosts,
+      updatedRows,
+      skippedPosts,
+      error: null,
+    });
+
+    return {
+      ok: true,
+      missingRows: Number(summary?.missingRows || 0),
+      resolvedPosts,
+      updatedRows,
+      remainingPosts,
+      skippedPosts,
+    };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : 'Unable to update missing X captions.';
+    await reportBackfillStatus(config, {
+      state: 'error',
+      message: `Caption update stopped: ${error}`,
+      checkedPosts,
+      totalPosts,
+      resolvedPosts,
+      updatedRows,
+      skippedPosts,
+      error,
+    });
+    return {
+      ok: false,
+      error,
+    };
+  } finally {
+    backfillInFlight = false;
   }
 }
 
@@ -153,7 +533,11 @@ async function injectIntoSupportedTabs() {
 async function ensureAlarm() {
   const existing = await chrome.alarms.get(SYNC_ALARM_NAME);
   if (!existing) {
-    chrome.alarms.create(SYNC_ALARM_NAME, { periodInMinutes: 1 });
+    try {
+      await chrome.alarms.create(SYNC_ALARM_NAME, { periodInMinutes: 0.5 });
+    } catch {
+      chrome.alarms.create(SYNC_ALARM_NAME, { periodInMinutes: 1 });
+    }
   }
 }
 
@@ -196,18 +580,24 @@ async function handleDiagnosticsReport(diagnostics) {
   await chrome.storage.local.set({ selectorDiagnostics: diagnostics, pendingCount });
   const config = await getBridgeConfig();
   if (config.bridgeSecret) {
-    await fetch(`http://127.0.0.1:${config.bridgePort}/api/v1/diagnostics`, {
+    const resp = await bridgeFetch(config, '/api/v1/diagnostics', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'X-XAL-Secret': config.bridgeSecret,
       },
       body: JSON.stringify({
         extensionId: chrome.runtime.id,
+        extensionVersion: getExtensionVersion(),
         pendingCount,
         ...diagnostics,
       }),
-    }).catch(() => {});
+    }).catch(() => null);
+    if (resp?.ok) {
+      const json = await resp.json().catch(() => null);
+      if (json?.backfillRequested && !backfillInFlight) {
+        triggerBackfillInBackground();
+      }
+    }
   }
 }
 
@@ -304,12 +694,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === 'XAL_UPDATE_MISSING_X_CAPTIONS') {
+    runMissingXCaptionBackfill().then(sendResponse);
+    return true;
+  }
+
   if (message.type === 'XAL_GET_STATUS') {
     (async () => {
       const config = await getBridgeConfig();
       const pendingCount = await getPendingCount();
       sendResponse({
         extensionId: chrome.runtime.id,
+        extensionVersion: getExtensionVersion(),
         browser: detectBrowserName(navigator.userAgent),
         pendingCount,
         bridgePort: config.bridgePort,
@@ -318,6 +714,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         lastSyncStatus: config.lastSyncStatus,
         lastError: config.lastError,
         selectorDiagnostics: config.selectorDiagnostics,
+        lastBackfillStatus: config.lastBackfillStatus,
       });
     })();
     return true;

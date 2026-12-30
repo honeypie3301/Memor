@@ -1,10 +1,12 @@
 use crate::models::{
-    ActivityEvent, ActivityFilter, ActivityPage, ActivityStats, DatabaseInfo, ImportProgress,
-    ImportRun,
+    ActivityEvent, ActivityFilter, ActivityPage, ActivityStats, CaptionBackfillResult,
+    CaptionBackfillStatus, DatabaseInfo, ImportProgress, ImportRun, MissingXCaptionSummary,
+    MissingXPostTarget, XCaptionUpdate,
 };
 use chrono::Utc;
 use rusqlite::{params, params_from_iter, types::Value, Connection};
 use serde_json::Value as JsonValue;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -588,6 +590,220 @@ impl Database {
         }
         let (ack, dups) = self.insert_events_tx(&events)?;
         Ok((ack.len(), dups.len()))
+    }
+
+    pub fn list_missing_x_caption_targets(
+        &self,
+        limit: usize,
+        backfill_requested: bool,
+    ) -> Result<MissingXCaptionSummary, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT post_id, post_url, post_text, post_author_handle
+                 FROM activities
+                 WHERE LOWER(COALESCE(platform, 'x')) = 'x'
+                   AND event_type IN ('like', 'unlike', 'bookmark', 'unbookmark', 'comment')
+                 ORDER BY COALESCE(activity_at, captured_at) DESC, id DESC",
+            )
+            .map_err(|e| format!("Failed querying X captions: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(|e| format!("Failed reading X caption rows: {e}"))?;
+
+        let mut missing_rows = 0i64;
+        let mut ordered_keys: Vec<String> = Vec::new();
+        let mut groups: HashMap<String, MissingXPostTarget> = HashMap::new();
+
+        for row in rows {
+            let (post_id_raw, post_url_raw, post_text, author_handle) =
+                row.map_err(|e| format!("Row decode failed: {e}"))?;
+            if !is_missing_or_placeholder_x_caption(post_text.as_deref()) {
+                continue;
+            }
+            let normalized_id = clean_numeric_post_id(post_id_raw.as_deref())
+                .or_else(|| post_url_raw.as_deref().and_then(extract_post_id));
+            let Some(post_url) = normalize_x_backfill_url(
+                normalized_id.as_deref(),
+                post_url_raw.as_deref(),
+                author_handle.as_deref(),
+            ) else {
+                continue;
+            };
+
+            missing_rows += 1;
+            let key = match &normalized_id {
+                Some(id) => format!("id:{id}"),
+                None => format!("url:{}", post_url.to_ascii_lowercase()),
+            };
+            if let Some(existing) = groups.get_mut(&key) {
+                existing.row_count += 1;
+                if existing.post_url.contains("/i/status/") && !post_url.contains("/i/status/") {
+                    existing.post_url = post_url;
+                }
+            } else {
+                ordered_keys.push(key.clone());
+                groups.insert(
+                    key,
+                    MissingXPostTarget {
+                        post_id: normalized_id,
+                        post_url,
+                        row_count: 1,
+                    },
+                );
+            }
+        }
+
+        let unique_posts_count = ordered_keys.len() as i64;
+        let unique_posts: Vec<MissingXPostTarget> = ordered_keys
+            .into_iter()
+            .take(limit)
+            .filter_map(|k| groups.remove(&k))
+            .collect();
+
+        Ok(MissingXCaptionSummary {
+            missing_rows,
+            unique_posts_count,
+            unique_posts,
+            backfill_requested,
+            backfill_status: CaptionBackfillStatus::default(),
+        })
+    }
+
+    pub fn apply_x_caption_updates(
+        &self,
+        updates: &[XCaptionUpdate],
+        backfill_requested: bool,
+    ) -> Result<CaptionBackfillResult, String> {
+        let mut by_id: HashMap<String, String> = HashMap::new();
+        let mut by_url: HashMap<String, String> = HashMap::new();
+        let mut skipped_posts = 0i64;
+
+        for u in updates {
+            let cleaned = strip_x_translation_chrome(&u.post_text);
+            if is_missing_or_placeholder_x_caption(Some(&cleaned)) {
+                skipped_posts += 1;
+                continue;
+            }
+            let normalized_id = clean_numeric_post_id(u.post_id.as_deref())
+                .or_else(|| u.post_url.as_deref().and_then(extract_post_id));
+            let normalized_url =
+                normalize_x_backfill_url(normalized_id.as_deref(), u.post_url.as_deref(), None);
+
+            if normalized_id.is_none() && normalized_url.is_none() {
+                skipped_posts += 1;
+                continue;
+            }
+            if let Some(id) = normalized_id {
+                by_id.entry(id).or_insert_with(|| cleaned.clone());
+            }
+            if let Some(url) = normalized_url {
+                by_url
+                    .entry(url.to_ascii_lowercase())
+                    .or_insert_with(|| cleaned);
+            }
+        }
+
+        let mut updated_rows = 0i64;
+        let mut matched_keys: BTreeSet<String> = BTreeSet::new();
+
+        if !by_id.is_empty() || !by_url.is_empty() {
+            let mut conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("Failed starting caption update tx: {e}"))?;
+
+            let candidates: Vec<(String, String)> = {
+                let mut select_stmt = tx
+                    .prepare(
+                        "SELECT id, post_id, post_url, post_text, post_author_handle
+                         FROM activities
+                         WHERE LOWER(COALESCE(platform, 'x')) = 'x'
+                           AND event_type IN ('like', 'unlike', 'bookmark', 'unbookmark', 'comment')",
+                    )
+                    .map_err(|e| format!("Failed preparing X caption scan: {e}"))?;
+
+                let rows = select_stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                        ))
+                    })
+                    .map_err(|e| format!("Failed scanning X captions: {e}"))?;
+
+                let mut out = Vec::new();
+                for row in rows {
+                    let (row_id, post_id_raw, post_url_raw, post_text, author_handle) =
+                        row.map_err(|e| format!("Row decode failed: {e}"))?;
+                    if !is_missing_or_placeholder_x_caption(post_text.as_deref()) {
+                        continue;
+                    }
+                    let normalized_id = clean_numeric_post_id(post_id_raw.as_deref())
+                        .or_else(|| post_url_raw.as_deref().and_then(extract_post_id));
+                    let normalized_url = normalize_x_backfill_url(
+                        normalized_id.as_deref(),
+                        post_url_raw.as_deref(),
+                        author_handle.as_deref(),
+                    );
+
+                    let replacement = normalized_id
+                        .as_deref()
+                        .and_then(|id| by_id.get(id))
+                        .or_else(|| {
+                            normalized_url
+                                .as_deref()
+                                .and_then(|u| by_url.get(&u.to_ascii_lowercase()))
+                        });
+
+                    if let Some(new_caption) = replacement {
+                        let match_key = match (&normalized_id, &normalized_url) {
+                            (Some(id), _) => format!("id:{id}"),
+                            (None, Some(u)) => format!("url:{}", u.to_ascii_lowercase()),
+                            (None, None) => row_id.clone(),
+                        };
+                        matched_keys.insert(match_key);
+                        out.push((row_id, new_caption.clone()));
+                    }
+                }
+                out
+            };
+
+            {
+                let mut update_stmt = tx
+                    .prepare_cached("UPDATE activities SET post_text = ?1 WHERE id = ?2")
+                    .map_err(|e| format!("Failed preparing caption update: {e}"))?;
+                for (row_id, new_caption) in candidates {
+                    let changed = update_stmt
+                        .execute(params![new_caption, row_id])
+                        .map_err(|e| format!("Caption update failed: {e}"))?;
+                    updated_rows += changed as i64;
+                }
+            }
+
+            tx.commit()
+                .map_err(|e| format!("Failed committing caption updates: {e}"))?;
+        }
+
+        let summary = self.list_missing_x_caption_targets(0, backfill_requested)?;
+        Ok(CaptionBackfillResult {
+            updated_rows,
+            matched_posts: matched_keys.len() as i64,
+            skipped_posts,
+            missing_rows: summary.missing_rows,
+            unique_posts_count: summary.unique_posts_count,
+        })
     }
 }
 
@@ -1320,3 +1536,214 @@ fn is_valid_event_type(s: &str) -> bool {
 fn is_valid_origin(s: &str) -> bool {
     matches!(s, "live_extension" | "archive_import")
 }
+
+fn clean_numeric_post_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn normalize_x_backfill_url(
+    post_id: Option<&str>,
+    post_url: Option<&str>,
+    author_handle: Option<&str>,
+) -> Option<String> {
+    let id = clean_numeric_post_id(post_id).or_else(|| post_url.and_then(extract_post_id));
+    if let Some(status_id) = id {
+        let handle = post_url
+            .and_then(extract_handle_from_url)
+            .or_else(|| {
+                author_handle
+                    .map(|h| h.trim().trim_start_matches('@').to_string())
+                    .filter(|h| {
+                        !h.is_empty()
+                            && !h.eq_ignore_ascii_case("i")
+                            && !h.eq_ignore_ascii_case("intent")
+                    })
+            });
+        return match handle {
+            Some(h) => Some(format!("https://x.com/{h}/status/{status_id}")),
+            None => Some(format!("https://x.com/i/status/{status_id}")),
+        };
+    }
+
+    let raw = post_url?.trim();
+    let rest = raw
+        .strip_prefix("https://x.com/")
+        .or_else(|| raw.strip_prefix("https://www.x.com/"))
+        .or_else(|| raw.strip_prefix("https://twitter.com/"))
+        .or_else(|| raw.strip_prefix("https://www.twitter.com/"))
+        .or_else(|| raw.strip_prefix("http://x.com/"))
+        .or_else(|| raw.strip_prefix("http://twitter.com/"))?;
+    let without_query = rest.split(['?', '#']).next().unwrap_or(rest);
+    let cleaned = without_query
+        .split("/photo/")
+        .next()
+        .unwrap_or(without_query)
+        .split("/video/")
+        .next()
+        .unwrap_or(without_query)
+        .trim_end_matches('/');
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(format!("https://x.com/{cleaned}"))
+    }
+}
+
+pub fn strip_x_translation_chrome(text: &str) -> String {
+    let mut s = text.trim();
+    loop {
+        let trimmed = s
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '∅' | '⊘' | '•' | '·'));
+        let lower = trimmed.to_ascii_lowercase();
+        let prefix_len = if lower.starts_with("auto-translated") {
+            "auto-translated".len()
+        } else if lower.starts_with("auto translated") {
+            "auto translated".len()
+        } else if lower.starts_with("translated from ") {
+            let after_from = &trimmed["translated from ".len()..];
+            let markers = [
+                "show original",
+                "view original",
+                "see original",
+                "rate this translation",
+                "translated by grok",
+            ];
+            let after_lower = after_from.to_ascii_lowercase();
+            let mut found_end: Option<usize> = None;
+            for marker in markers {
+                if let Some(pos) = after_lower.find(marker) {
+                    if pos <= 45 {
+                        found_end = Some("translated from ".len() + pos + marker.len());
+                        break;
+                    }
+                }
+            }
+            match found_end {
+                Some(end) => end,
+                None => break,
+            }
+        } else {
+            break;
+        };
+
+        let after_prefix = &trimmed[prefix_len..];
+        let after_prefix_trimmed =
+            after_prefix.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '•' | '·' | '|'));
+        let after_lower = after_prefix_trimmed.to_ascii_lowercase();
+        let mut next = after_prefix_trimmed;
+        for marker in [
+            "show original",
+            "view original",
+            "see original",
+            "rate this translation",
+            "translated by grok",
+        ] {
+            if after_lower.starts_with(marker) {
+                next = &after_prefix_trimmed[marker.len()..];
+                break;
+            }
+        }
+        let next_trimmed = next.trim();
+        if next_trimmed.len() == s.len() {
+            break;
+        }
+        s = next_trimmed;
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn is_missing_or_placeholder_x_caption(text: Option<&str>) -> bool {
+    let Some(raw) = text else {
+        return true;
+    };
+    let trimmed = strip_x_translation_chrome(raw);
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "no post text captured."
+            | "no post text recorded in source."
+            | "show original"
+            | "view original"
+            | "see original"
+            | "translate post"
+            | "see translation"
+            | "rate this translation"
+            | "translated by grok"
+            | "auto-translated"
+            | "auto translated"
+    ) {
+        return true;
+    }
+
+    let stripped_chrome = trimmed
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '∅' | '⊘' | '•' | '·'));
+    let sc_lower = stripped_chrome.to_ascii_lowercase();
+    if sc_lower.starts_with("translated from ") {
+        let rest = &stripped_chrome["translated from ".len()..];
+        let mut rest_clean = rest.trim();
+        for marker in [
+            "show original",
+            "view original",
+            "see original",
+            "rate this translation",
+            "translated by grok",
+        ] {
+            if let Some(pos) = rest_clean.to_ascii_lowercase().rfind(marker) {
+                if pos + marker.len() == rest_clean.len() {
+                    rest_clean = rest_clean[..pos].trim();
+                    break;
+                }
+            }
+        }
+        if !rest_clean.is_empty()
+            && rest_clean.chars().count() <= 40
+            && rest_clean
+                .chars()
+                .all(|c| c.is_alphabetic() || c.is_whitespace() || matches!(c, '(' | ')' | '/' | '-'))
+        {
+            return true;
+        }
+    }
+
+    if lower.starts_with("[media]") {
+        let rest = trimmed["[media]".len()..].trim();
+        if rest.is_empty() {
+            return true;
+        }
+        let rest_lower = rest.to_ascii_lowercase();
+        if matches!(
+            rest_lower.as_str(),
+            "image"
+                | "photo"
+                | "video"
+                | "gif"
+                | "embedded video"
+                | "avatar"
+                | "profile picture"
+                | "画像"
+                | "写真"
+                | "動画"
+        ) {
+            return true;
+        }
+        if let Some(handle) = rest.strip_prefix('@') {
+            if !handle.is_empty()
+                && handle.len() <= 30
+                && handle.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+

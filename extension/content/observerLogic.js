@@ -85,6 +85,56 @@ export function isChromeOnlyCaptionText(text) {
   );
 }
 
+export function isMissingOrPlaceholderXCaption(text) {
+  if (text === null || text === undefined) return true;
+  const cleaned = stripTranslationChrome(String(text));
+  if (!cleaned) return true;
+  const lower = cleaned.toLowerCase();
+  if (
+    lower === 'no post text captured.' ||
+    lower === 'no post text recorded in source.'
+  ) {
+    return true;
+  }
+  if (
+    /^\[media\](?:\s*(?:@[a-z0-9_]{1,30}|image|photo|video|gif|embedded video|avatar|profile picture|画像|写真|動画))?$/i.test(
+      cleaned
+    )
+  ) {
+    return true;
+  }
+  return /^(?:[\s∅⊘•·]*(?:translated from [\p{L}\s()/-]{2,40}|auto[- ]translated(?:\s+from\s+[\p{L}\s()/-]{2,40})?|translated by grok)(?:\s*(?:show original|view original|see original|rate this translation))?|show original|view original|see original|translate post|see translation|rate this translation)$/iu.test(
+    cleaned
+  );
+}
+
+export function normalizeXPostUrl(postId, postUrl, authorHandle) {
+  const fromUrl = parseStatusUrl(postUrl || '');
+  const id =
+    (typeof postId === 'string' && /^\d+$/.test(postId.trim()) ? postId.trim() : null) ||
+    fromUrl.postId;
+  if (id) {
+    const rawHandle =
+      fromUrl.handle ||
+      (typeof authorHandle === 'string' ? authorHandle.trim().replace(/^@/, '') : '') ||
+      '';
+    if (rawHandle && rawHandle.toLowerCase() !== 'i' && rawHandle.toLowerCase() !== 'intent') {
+      return `https://x.com/${rawHandle}/status/${id}`;
+    }
+    return `https://x.com/i/status/${id}`;
+  }
+  if (typeof postUrl === 'string' && /^https?:\/\/(?:www\.)?(?:x|twitter)\.com\//i.test(postUrl.trim())) {
+    return postUrl
+      .trim()
+      .replace(/^http:\/\//i, 'https://')
+      .replace(/^https:\/\/(?:www\.)?twitter\.com\//i, 'https://x.com/')
+      .replace(/\/(?:photo|video)\/\d+.*$/i, '')
+      .split('?')[0]
+      .split('#')[0];
+  }
+  return null;
+}
+
 export function classifyControlState(signals) {
   const testId = (signals.dataTestId || '').toLowerCase();
   const ariaLabel = (signals.ariaLabel || '').toLowerCase();

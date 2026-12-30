@@ -1,5 +1,5 @@
 (() => {
-  const OBSERVER_VERSION = '2026-12-30-c';
+  const OBSERVER_VERSION = '2026-12-30-d';
   const runtimeId = typeof chrome !== 'undefined' && chrome.runtime ? chrome.runtime.id || 'mock' : 'none';
   const guardKey = `${runtimeId}:${OBSERVER_VERSION}`;
   if (window.__memorSightGuard === guardKey) {
@@ -106,6 +106,29 @@
     }
     return /^(?:show original|view original|see original|translate post|see translation|rate this translation|show more|show less|read more|replying to\b.*|edited|pinned|ad|promoted|\d+[smhd]|\d+:\d+(?:\s*(?:am|pm))?|@[\w.]{1,40}|[\d,.]+[kmb]?)$/iu.test(
       t
+    );
+  }
+
+  function isMissingOrPlaceholderXCaption(text) {
+    if (text === null || text === undefined) return true;
+    const cleaned = stripTranslationChrome(String(text));
+    if (!cleaned) return true;
+    const lower = cleaned.toLowerCase();
+    if (
+      lower === 'no post text captured.' ||
+      lower === 'no post text recorded in source.'
+    ) {
+      return true;
+    }
+    if (
+      /^\[media\](?:\s*(?:@[a-z0-9_]{1,30}|image|photo|video|gif|embedded video|avatar|profile picture|画像|写真|動画))?$/i.test(
+        cleaned
+      )
+    ) {
+      return true;
+    }
+    return /^(?:[\s∅⊘•·]*(?:translated from [\p{L}\s()/-]{2,40}|auto[- ]translated(?:\s+from\s+[\p{L}\s()/-]{2,40})?|translated by grok)(?:\s*(?:show original|view original|see original|rate this translation))?|show original|view original|see original|translate post|see translation|rate this translation)$/iu.test(
+      cleaned
     );
   }
 
@@ -404,12 +427,11 @@
     return { text: legacy || null, source: legacy ? 'legacyQuery' : 'none', counts };
   }
 
-  function extractXPostMetadata(control) {
-    const article = findXTweetContainer(control);
+  function extractXPostMetadataFromArticle(article, targetPostId = null) {
     if (!article) {
       const urlInfo = parseXStatusUrl(window.location.pathname);
       return {
-        postId: urlInfo.postId,
+        postId: targetPostId || urlInfo.postId,
         postUrl: urlInfo.postUrl,
         postText: null,
         postAuthorHandle: urlInfo.handle,
@@ -452,7 +474,7 @@
     }
     if (!postId) {
       const urlInfo = parseXStatusUrl(window.location.pathname);
-      postId = urlInfo.postId;
+      postId = targetPostId || urlInfo.postId;
       postUrl = urlInfo.postUrl;
       postAuthorHandle = urlInfo.handle;
     }
@@ -535,6 +557,97 @@
         ...textRes.counts,
       },
     };
+  }
+
+  function extractXPostMetadata(control) {
+    return extractXPostMetadataFromArticle(findXTweetContainer(control));
+  }
+
+  function extractXCaptionsForIds(requestedIds) {
+    if (resolvePlatformObserver().id !== 'x') return { found: [] };
+    if (typeof document.querySelectorAll !== 'function') return { found: [] };
+    const wanted = new Set(
+      (Array.isArray(requestedIds) ? requestedIds : [])
+        .map((id) => String(id || '').trim())
+        .filter(Boolean)
+    );
+    if (wanted.size === 0) return { found: [] };
+
+    const articles = document.querySelectorAll('article[data-testid="tweet"], article, [role="article"]');
+    const foundById = new Map();
+
+    for (const art of articles) {
+      const meta = extractXPostMetadataFromArticle(art);
+      if (!meta?.postId || !wanted.has(meta.postId) || foundById.has(meta.postId)) continue;
+      if (isMissingOrPlaceholderXCaption(meta.postText)) continue;
+      foundById.set(meta.postId, {
+        postId: meta.postId,
+        postUrl: meta.postUrl,
+        postText: stripTranslationChrome(meta.postText),
+      });
+    }
+
+    const docInfo = parseXStatusUrl(window.location.pathname || '');
+    if (docInfo.postId && wanted.has(docInfo.postId) && !foundById.has(docInfo.postId)) {
+      const ogEl =
+        typeof document.querySelector === 'function'
+          ? document.querySelector('meta[property="og:description"], meta[name="description"]')
+          : null;
+      const ogDesc = ogEl?.getAttribute?.('content') || '';
+      const fromDoc = stripTranslationChrome(parseXDocumentCaption(document.title || '', ogDesc));
+      if (fromDoc && !isMissingOrPlaceholderXCaption(fromDoc)) {
+        foundById.set(docInfo.postId, {
+          postId: docInfo.postId,
+          postUrl: docInfo.postUrl,
+          postText: fromDoc,
+        });
+      }
+    }
+
+    return { found: Array.from(foundById.values()) };
+  }
+
+  function extractXCaptionForPost(targetPostId) {
+    if (resolvePlatformObserver().id !== 'x') return { found: null };
+    const id = String(targetPostId || '').trim() || parseXStatusUrl(window.location.pathname || '').postId;
+    if (!id) return { found: null };
+
+    if (typeof document.querySelectorAll === 'function') {
+      const articles = document.querySelectorAll('article[data-testid="tweet"], article, [role="article"]');
+      for (const art of articles) {
+        const meta = extractXPostMetadataFromArticle(art, id);
+        if (meta?.postId === id && !isMissingOrPlaceholderXCaption(meta.postText)) {
+          return {
+            found: {
+              postId: meta.postId,
+              postUrl: meta.postUrl,
+              postText: stripTranslationChrome(meta.postText),
+            },
+          };
+        }
+      }
+    }
+
+    const docInfo = parseXStatusUrl(window.location.pathname || '');
+    if (docInfo.postId && docInfo.postId === id) {
+      const ogEl =
+        typeof document.querySelector === 'function'
+          ? document.querySelector('meta[property="og:description"], meta[name="description"]')
+          : null;
+      const ogDesc = ogEl?.getAttribute?.('content') || '';
+      const fromDoc = stripTranslationChrome(parseXDocumentCaption(document.title || '', ogDesc));
+      if (fromDoc && !isMissingOrPlaceholderXCaption(fromDoc)) {
+        return {
+          found: {
+            postId: id,
+            postUrl: docInfo.postUrl,
+            postText: fromDoc,
+          },
+        };
+      }
+    }
+
+    return { found: null };
   }
 
   function extractXFollowTarget(control) {
@@ -1493,6 +1606,14 @@
     if (message?.type === 'XAL_SCAN_LIKES') {
       const res = scanVisibleLikedPosts();
       sendResponse(res);
+      return false;
+    }
+    if (message?.type === 'XAL_EXTRACT_CAPTIONS_FOR_IDS') {
+      sendResponse(extractXCaptionsForIds(message.postIds));
+      return false;
+    }
+    if (message?.type === 'XAL_EXTRACT_CAPTION_FOR_POST') {
+      sendResponse(extractXCaptionForPost(message.postId));
       return false;
     }
     if (message?.type === 'XAL_PING') {
