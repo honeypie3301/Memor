@@ -6,6 +6,7 @@ const portInput = document.getElementById('portInput');
 const secretInput = document.getElementById('secretInput');
 const saveBtn = document.getElementById('saveBtn');
 const syncBtn = document.getElementById('syncBtn');
+const scanBtn = document.getElementById('scanBtn');
 const noticeBox = document.getElementById('noticeBox');
 
 function formatDate(iso) {
@@ -60,6 +61,26 @@ syncBtn.addEventListener('click', async () => {
   } finally {
     syncBtn.disabled = false;
     syncBtn.textContent = 'Sync Now';
+  }
+});
+
+scanBtn.addEventListener('click', async () => {
+  scanBtn.disabled = true;
+  scanBtn.textContent = 'Scanning...';
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'XAL_SCAN_ACTIVE_TAB' });
+    await refreshStatus();
+    if (res?.ok) {
+      noticeBox.textContent =
+        res.found > 0
+          ? `Captured ${res.found} visible liked post(s) and synced.`
+          : 'No uncaptured liked posts visible on active X tab.';
+    } else if (res?.error) {
+      noticeBox.textContent = res.error;
+    }
+  } finally {
+    scanBtn.disabled = false;
+    scanBtn.textContent = 'Scan Open X Likes';
   }
 });
 

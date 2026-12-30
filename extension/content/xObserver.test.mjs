@@ -126,4 +126,25 @@ test('xObserver.js initializes in content-script VM and captures confirmed state
   assert.equal(sentMessages[0].event.postId, '190000000001');
   assert.equal(sentMessages[0].event.postAuthorHandle, 'alice');
   assert.equal(sentMessages[0].event.sourceBrowser, 'opera_gx');
+
+  // Simulate React unmounting the old Like button and inserting a new Unlike button inside the tweet scope
+  const oldBtn = new MockElement({ 'data-testid': 'like', 'aria-label': '10 Likes. Like', 'aria-pressed': 'false' });
+  oldBtn.isConnected = true;
+  oldBtn._closestMap.set('button, [role="button"]', oldBtn);
+  oldBtn._closestMap.set('article[data-testid="tweet"], article', articleEl);
+  oldBtn._closestMap.set('article[data-testid="tweet"], [data-testid="UserCell"], main', articleEl);
+
+  const newBtn = new MockElement({ 'data-testid': 'unlike', 'aria-label': '11 Likes. Liked', 'aria-pressed': 'true' });
+  newBtn.isConnected = true;
+  newBtn._closestMap.set('article[data-testid="tweet"], article', articleEl);
+
+  listeners.get('click')({ target: oldBtn });
+  oldBtn.isConnected = false;
+  articleEl._queryMap.set('[data-testid="unlike"], [data-testid="like"]', newBtn);
+  mutationCallback([]);
+
+  assert.equal(sentMessages.length, 2);
+  assert.equal(sentMessages[1].event.eventType, 'like');
+  assert.equal(sentMessages[1].event.postId, '190000000001');
 });
+

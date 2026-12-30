@@ -3,6 +3,23 @@
  * Ensures unacknowledged events are never deleted and exact pending counts are reported.
  */
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function fetchWithRetry(fetchFn, url, init, attempts = 2) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fetchFn(url, init);
+    } catch (err) {
+      lastErr = err;
+      if (i + 1 < attempts) {
+        await sleep(180);
+      }
+    }
+  }
+  throw lastErr;
+}
+
 export async function executeSyncCycle({
   config,
   browser,
@@ -13,11 +30,20 @@ export async function executeSyncCycle({
   updateBadge,
   saveStorage,
   fetchFn = fetch,
+  refreshConfigFn = null,
 }) {
   const initialPending = await getPendingCount();
   await updateBadge(initialPending);
 
-  if (!config.bridgeSecret) {
+  let activeConfig = config;
+  if (!activeConfig.bridgeSecret && typeof refreshConfigFn === 'function') {
+    const refreshed = await refreshConfigFn().catch(() => null);
+    if (refreshed?.bridgeSecret) {
+      activeConfig = refreshed;
+    }
+  }
+
+  if (!activeConfig.bridgeSecret) {
     await saveStorage({
       lastSyncStatus: 'unpaired',
       lastError: 'Bridge pairing secret is not configured in extension popup.',
@@ -26,7 +52,7 @@ export async function executeSyncCycle({
     return { ok: false, reason: 'missing_secret', pendingCount: initialPending };
   }
 
-  const baseUrl = `http://127.0.0.1:${config.bridgePort}`;
+  let baseUrl = `http://127.0.0.1:${activeConfig.bridgePort}`;
 
   const reportPendingToDesktop = async (remainingCount) => {
     try {
@@ -34,7 +60,7 @@ export async function executeSyncCycle({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-XAL-Secret': config.bridgeSecret,
+          'X-XAL-Secret': activeConfig.bridgeSecret,
         },
         body: JSON.stringify({
           browser,
@@ -47,13 +73,35 @@ export async function executeSyncCycle({
     }
   };
 
+  const fetchWithAuthRefresh = async (path, init) => {
+    let resp = await fetchWithRetry(fetchFn, `${baseUrl}${path}`, {
+      ...init,
+      headers: {
+        ...(init.headers || {}),
+        'X-XAL-Secret': activeConfig.bridgeSecret,
+      },
+    });
+    if (resp.status === 401 && typeof refreshConfigFn === 'function') {
+      const refreshed = await refreshConfigFn().catch(() => null);
+      if (refreshed?.bridgeSecret && refreshed.bridgeSecret !== activeConfig.bridgeSecret) {
+        activeConfig = refreshed;
+        baseUrl = `http://127.0.0.1:${activeConfig.bridgePort}`;
+        resp = await fetchWithRetry(fetchFn, `${baseUrl}${path}`, {
+          ...init,
+          headers: {
+            ...(init.headers || {}),
+            'X-XAL-Secret': activeConfig.bridgeSecret,
+          },
+        });
+      }
+    }
+    return resp;
+  };
+
   try {
     if (initialPending === 0) {
-      const healthResp = await fetchFn(`${baseUrl}/api/v1/health?pendingCount=0`, {
+      const healthResp = await fetchWithAuthRefresh('/api/v1/health?pendingCount=0', {
         method: 'GET',
-        headers: {
-          'X-XAL-Secret': config.bridgeSecret,
-        },
       });
       if (!healthResp.ok) {
         throw new Error(`Bridge health check HTTP ${healthResp.status}`);
@@ -78,11 +126,10 @@ export async function executeSyncCycle({
       const batch = await getPendingBatch(100);
       if (batch.length === 0) break;
 
-      const resp = await fetchFn(`${baseUrl}/api/v1/events/batch`, {
+      const resp = await fetchWithAuthRefresh('/api/v1/events/batch', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-XAL-Secret': config.bridgeSecret,
         },
         body: JSON.stringify({
           browser,

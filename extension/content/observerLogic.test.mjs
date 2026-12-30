@@ -23,6 +23,10 @@ test('classifyControlState & resolveTransitionEventType detect real state flips'
   const afterFollow = classifyControlState({ dataTestId: '12345-unfollow', ariaLabel: 'Following @alice', textContent: 'Following' });
   assert.equal(resolveTransitionEventType(beforeFollow, afterFollow), 'follow');
   assert.equal(resolveTransitionEventType(afterFollow, beforeFollow), 'unfollow');
+
+  const countBefore = classifyControlState({ ariaLabel: '42 Likes. Like', ariaPressed: 'false' });
+  const countAfter = classifyControlState({ ariaLabel: '43 Likes. Liked', ariaPressed: 'true' });
+  assert.equal(resolveTransitionEventType(countBefore, countAfter), 'like');
 });
 
 test('parseStatusUrl and detectBrowserName handle X URLs and Opera GX UA', () => {

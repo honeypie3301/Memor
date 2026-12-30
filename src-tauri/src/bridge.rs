@@ -119,19 +119,37 @@ impl BridgeState {
         self.last_bind_error.lock().ok().and_then(|e| e.clone())
     }
 
+    pub fn sync_staged_extension_defaults(&self) {
+        let cfg = self.get_config();
+        let path = self.extension_dir.join("bridge-defaults.json");
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let body = serde_json::json!({
+            "bridgePort": cfg.port,
+            "bridgeSecret": cfg.secret,
+        })
+        .to_string();
+        let _ = fs::write(path, body);
+    }
+
     pub fn rotate_secret(&self) -> Result<BridgeConfig, String> {
-        let mut cfg = self.config.lock().map_err(|_| "Lock poisoned".to_string())?;
-        cfg.secret = generate_secret_hex();
-        save_bridge_file(
-            &self.config_path,
-            &PersistedBridgeFile {
-                port: cfg.port,
-                secret: cfg.secret.clone(),
-                allowed_extension_ids: cfg.allowed_extension_ids.clone(),
-                auto_start_bridge: cfg.auto_start_bridge,
-            },
-        )?;
-        Ok(cfg.clone())
+        let updated = {
+            let mut cfg = self.config.lock().map_err(|_| "Lock poisoned".to_string())?;
+            cfg.secret = generate_secret_hex();
+            save_bridge_file(
+                &self.config_path,
+                &PersistedBridgeFile {
+                    port: cfg.port,
+                    secret: cfg.secret.clone(),
+                    allowed_extension_ids: cfg.allowed_extension_ids.clone(),
+                    auto_start_bridge: cfg.auto_start_bridge,
+                },
+            )?;
+            cfg.clone()
+        };
+        self.sync_staged_extension_defaults();
+        Ok(updated)
     }
 
     pub fn start_listener_if_enabled(
@@ -261,6 +279,7 @@ impl BridgeState {
             cfg.clone()
         };
 
+        self.sync_staged_extension_defaults();
         let _ = app.emit("activities_updated", true);
         Ok(updated)
     }
@@ -512,6 +531,9 @@ fn attach_cors<R: std::io::Read>(resp: &mut Response<R>, origin: Option<&str>) {
         resp.add_header(h);
     }
     if let Ok(h) = Header::from_bytes("Access-Control-Allow-Methods", "GET, POST, OPTIONS") {
+        resp.add_header(h);
+    }
+    if let Ok(h) = Header::from_bytes("Connection", "close") {
         resp.add_header(h);
     }
 }

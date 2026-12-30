@@ -22,7 +22,7 @@ export function classifyControlState(signals) {
   if (/\bunlike\b/.test(ariaLabel) || /\bliked\b/.test(ariaLabel)) {
     return { category: 'like', active: true, signal: 'aria:liked' };
   }
-  if (/^like\b/.test(ariaLabel)) {
+  if (/(?:^|\.\s*)like\b|\blike$/.test(ariaLabel)) {
     return { category: 'like', active: false, signal: 'aria:like' };
   }
 
@@ -39,7 +39,7 @@ export function classifyControlState(signals) {
   if (/\bremove bookmark\b|\bbookmarked\b/.test(ariaLabel)) {
     return { category: 'bookmark', active: true, signal: 'aria:bookmarked' };
   }
-  if (/^bookmark\b/.test(ariaLabel)) {
+  if (/(?:^|\.\s*)bookmark\b|\bbookmark$/.test(ariaLabel)) {
     return { category: 'bookmark', active: false, signal: 'aria:bookmark' };
   }
 

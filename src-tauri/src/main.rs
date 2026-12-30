@@ -16,8 +16,13 @@ use models::{
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent};
+
+static IS_WINDOW_FOCUSED: AtomicBool = AtomicBool::new(true);
 
 struct AppState {
     db: Arc<Database>,
@@ -70,7 +75,7 @@ fn pick_and_import_archive(
         return Ok(None);
     };
     let run = import_archive_zip_file(&state.db, &path, &app)?;
-    trim_windows_working_set();
+    trim_windows_working_set(!IS_WINDOW_FOCUSED.load(Ordering::SeqCst));
     Ok(Some(run))
 }
 
@@ -113,7 +118,7 @@ fn export_activities(
     };
 
     fs::write(&dest, content).map_err(|e| format!("Failed writing export: {e}"))?;
-    trim_windows_working_set();
+    trim_windows_working_set(!IS_WINDOW_FOCUSED.load(Ordering::SeqCst));
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -130,7 +135,7 @@ fn backup_database(state: State<'_, AppState>) -> Result<String, String> {
         .ok_or_else(|| "Backup cancelled".to_string())?;
 
     state.db.backup_to_path(&dest)?;
-    trim_windows_working_set();
+    trim_windows_working_set(!IS_WINDOW_FOCUSED.load(Ordering::SeqCst));
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -170,7 +175,7 @@ fn restore_database(state: State<'_, AppState>) -> Result<Option<RestoreResult>,
         state.db.restore_from_sqlite_path(&src)?
     };
 
-    trim_windows_working_set();
+    trim_windows_working_set(!IS_WINDOW_FOCUSED.load(Ordering::SeqCst));
     Ok(Some(RestoreResult {
         restored,
         duplicates,
@@ -194,7 +199,9 @@ fn detect_browsers() -> Vec<BrowserInfo> {
 
 #[tauri::command]
 fn stage_extension(state: State<'_, AppState>) -> Result<String, String> {
-    stage_extension_files(&state.extension_dir)
+    let dir = stage_extension_files(&state.extension_dir)?;
+    state.bridge.sync_staged_extension_defaults();
+    Ok(dir)
 }
 
 #[tauri::command]
@@ -298,8 +305,9 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn trim_memory() {
-    trim_windows_working_set();
+fn trim_memory(state: State<'_, AppState>) {
+    state.db.shrink_memory();
+    trim_windows_working_set(true);
 }
 
 fn serialize_csv(events: &[ActivityEvent]) -> String {
@@ -377,19 +385,125 @@ fn fit_window_to_work_area(window: &tauri::WebviewWindow) {
     let _ = window;
 }
 
-fn trim_windows_working_set() {
+#[cfg(windows)]
+fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+    use std::collections::{HashMap, VecDeque};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return Vec::new();
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                children
+                    .entry(entry.th32ParentProcessID)
+                    .or_default()
+                    .push(entry.th32ProcessID);
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+    }
+
+    let mut out = Vec::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(root_pid);
+    while let Some(pid) = queue.pop_front() {
+        if let Some(kids) = children.get(&pid) {
+            for &kid in kids {
+                if kid != root_pid && !out.contains(&kid) {
+                    out.push(kid);
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+unsafe fn set_eco_qos(proc_handle: windows_sys::Win32::Foundation::HANDLE, enable: bool) {
+    use windows_sys::Win32::System::Threading::{
+        ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE,
+    };
+    let mask =
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: mask,
+        StateMask: if enable { mask } else { 0 },
+    };
+    let _ = SetProcessInformation(
+        proc_handle,
+        ProcessPowerThrottling,
+        &state as *const _ as *const _,
+        std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+    );
+}
+
+fn trim_windows_working_set(throttle_idle: bool) {
     #[cfg(windows)]
     unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
         use windows_sys::Win32::System::Threading::{
-            GetCurrentProcess, SetProcessWorkingSetSize,
+            GetCurrentProcess, GetCurrentProcessId, OpenProcess, SetProcessWorkingSetSize,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
         };
+
         let heap = GetProcessHeap();
         if !heap.is_null() {
             HeapCompact(heap, 0);
         }
-        let proc = GetCurrentProcess();
-        SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+        let self_proc = GetCurrentProcess();
+        set_eco_qos(self_proc, throttle_idle);
+        SetProcessWorkingSetSize(self_proc, usize::MAX, usize::MAX);
+
+        let access =
+            PROCESS_SET_QUOTA | PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+        for child_pid in collect_descendant_pids(GetCurrentProcessId()) {
+            let child_handle = OpenProcess(access, 0, child_pid);
+            if !child_handle.is_null() {
+                set_eco_qos(child_handle, throttle_idle);
+                SetProcessWorkingSetSize(child_handle, usize::MAX, usize::MAX);
+                CloseHandle(child_handle);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = throttle_idle;
+}
+
+fn set_windows_active_performance() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SET_INFORMATION,
+        };
+        set_eco_qos(GetCurrentProcess(), false);
+        let access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+        for child_pid in collect_descendant_pids(GetCurrentProcessId()) {
+            let child_handle = OpenProcess(access, 0, child_pid);
+            if !child_handle.is_null() {
+                set_eco_qos(child_handle, false);
+                CloseHandle(child_handle);
+            }
+        }
     }
 }
 
@@ -405,9 +519,11 @@ fn main() {
             .expect("Failed to initialize bridge config"),
     );
     let _ = stage_extension_files(&extension_dir);
+    bridge.sync_staged_extension_defaults();
 
     let db_for_bridge = Arc::clone(&db);
     let bridge_for_server = Arc::clone(&bridge);
+    let db_for_events = Arc::clone(&db);
 
     tauri::Builder::default()
         .manage(AppState {
@@ -422,10 +538,32 @@ fn main() {
             let _ = bridge_for_server.start_listener_if_enabled(db_for_bridge, app.handle().clone());
             Ok(())
         })
-        .on_window_event(|_window, event| {
-            if let WindowEvent::Focused(false) = event {
-                trim_windows_working_set();
+        .on_window_event(move |window, event| match event {
+            WindowEvent::Focused(false) => {
+                IS_WINDOW_FOCUSED.store(false, Ordering::SeqCst);
+                db_for_events.shrink_memory();
+                trim_windows_working_set(true);
+                let db_delayed = Arc::clone(&db_for_events);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1200));
+                    if !IS_WINDOW_FOCUSED.load(Ordering::SeqCst) {
+                        db_delayed.shrink_memory();
+                        trim_windows_working_set(true);
+                    }
+                });
             }
+            WindowEvent::Focused(true) => {
+                IS_WINDOW_FOCUSED.store(true, Ordering::SeqCst);
+                set_windows_active_performance();
+            }
+            WindowEvent::Resized(_) => {
+                if window.is_minimized().unwrap_or(false) {
+                    IS_WINDOW_FOCUSED.store(false, Ordering::SeqCst);
+                    db_for_events.shrink_memory();
+                    trim_windows_working_set(true);
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_stats,

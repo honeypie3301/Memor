@@ -27,7 +27,8 @@ impl Database {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
-             PRAGMA temp_store = MEMORY;",
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -1024;",
         )
         .map_err(|e| format!("Failed to configure SQLite pragmas: {e}"))?;
 
@@ -105,6 +106,12 @@ impl Database {
             path: db_path,
             conn: Mutex::new(conn),
         })
+    }
+
+    pub fn shrink_memory(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);");
+        }
     }
 
     pub fn insert_events_tx(

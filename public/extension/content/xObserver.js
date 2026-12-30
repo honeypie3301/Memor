@@ -1,4 +1,10 @@
 (() => {
+  const runtimeId = typeof chrome !== 'undefined' && chrome.runtime ? chrome.runtime.id || 'mock' : 'none';
+  if (window.__memorSightRuntimeId === runtimeId) {
+    return;
+  }
+  window.__memorSightRuntimeId = runtimeId;
+
   function classifyControlState(signals) {
     const testId = (signals.dataTestId || '').toLowerCase();
     const ariaLabel = (signals.ariaLabel || '').toLowerCase();
@@ -18,7 +24,7 @@
     if (/\bunlike\b/.test(ariaLabel) || /\bliked\b/.test(ariaLabel)) {
       return { category: 'like', active: true, signal: 'aria:liked' };
     }
-    if (/^like\b/.test(ariaLabel)) {
+    if (/(?:^|\.\s*)like\b|\blike$/.test(ariaLabel)) {
       return { category: 'like', active: false, signal: 'aria:like' };
     }
 
@@ -35,7 +41,7 @@
     if (/\bremove bookmark\b|\bbookmarked\b/.test(ariaLabel)) {
       return { category: 'bookmark', active: true, signal: 'aria:bookmarked' };
     }
-    if (/^bookmark\b/.test(ariaLabel)) {
+    if (/(?:^|\.\s*)bookmark\b|\bbookmark$/.test(ariaLabel)) {
       return { category: 'bookmark', active: false, signal: 'aria:bookmark' };
     }
 
@@ -103,7 +109,17 @@
     return 'chromium';
   }
 
+  const EXACT_TESTID_SELECTOR =
+    '[data-testid="like"], [data-testid="unlike"], [data-testid="bookmark"], [data-testid="removeBookmark"], [data-testid$="-follow"], [data-testid$="-unfollow"], [data-testid="follow"], [data-testid="unfollow"]';
+
+  const CATEGORY_SELECTORS = {
+    like: '[data-testid="unlike"], [data-testid="like"]',
+    bookmark: '[data-testid="removeBookmark"], [data-testid="bookmark"]',
+    follow: '[data-testid$="-unfollow"], [data-testid$="-follow"], [data-testid="unfollow"], [data-testid="follow"]',
+  };
+
   const pendingTransitions = new WeakMap();
+  const scannedLikedPostIds = new Set();
   const diagnostics = {
     tweetContainersSeen: 0,
     actionButtonsClassified: 0,
@@ -111,6 +127,26 @@
     confirmedTransitions: 0,
     lastSignalAt: null,
   };
+
+  function sendMessageWithRetry(msg, retry = true) {
+    if (typeof chrome === 'undefined' || typeof chrome.runtime?.sendMessage !== 'function') {
+      return Promise.resolve(null);
+    }
+    return chrome.runtime.sendMessage(msg).catch((err) => {
+      if (!retry) return null;
+      const message = String(err?.message || err || '');
+      if (message.includes('context invalidated')) return null;
+      return new Promise((resolve) => {
+        window.setTimeout(() => {
+          if (typeof chrome.runtime?.sendMessage !== 'function') {
+            resolve(null);
+            return;
+          }
+          chrome.runtime.sendMessage(msg).then(resolve).catch(() => resolve(null));
+        }, 250);
+      });
+    });
+  }
 
   function readSignals(el) {
     if (!el || !(el instanceof Element)) return null;
@@ -124,6 +160,8 @@
 
   function findActionControl(target) {
     if (!target || !(target instanceof Element)) return null;
+    const exact = typeof target.closest === 'function' ? target.closest(EXACT_TESTID_SELECTOR) : null;
+    if (exact) return exact;
     return target.closest('button, [role="button"]');
   }
 
@@ -159,15 +197,25 @@
     let postAuthorHandle = null;
 
     const links = article.querySelectorAll('a[href*="/status/"]');
+    let fallbackInfo = null;
     for (const a of links) {
       const href = a.getAttribute('href') || '';
       const info = parseStatusUrl(href);
-      if (info.postId) {
+      if (!info.postId) continue;
+      if (typeof a.querySelector === 'function' && a.querySelector('time')) {
         postId = info.postId;
         postUrl = info.postUrl;
         postAuthorHandle = info.handle;
         break;
       }
+      if (!fallbackInfo) {
+        fallbackInfo = info;
+      }
+    }
+    if (!postId && fallbackInfo) {
+      postId = fallbackInfo.postId;
+      postUrl = fallbackInfo.postUrl;
+      postAuthorHandle = fallbackInfo.handle;
     }
 
     const textEl = article.querySelector('[data-testid="tweetText"]');
@@ -255,7 +303,7 @@
     );
   }
 
-  function buildEventPayload(eventType, control, beforeState, afterState) {
+  function buildEventPayload(eventType, control, beforeState, afterState, customDedupeKey) {
     const adapter = resolvePlatformObserver();
     const nowIso = new Date().toISOString();
     const { accountUsername, accountDisplayName } = adapter.readLoggedInAccount();
@@ -294,7 +342,7 @@
       activityAt: nowIso,
       capturedAt: nowIso,
       sourceBrowser: detectBrowserName(navigator.userAgent),
-      dedupeKey: `live:${adapter.id}:${eventType}:${targetKey}:${nowIso}`,
+      dedupeKey: customDedupeKey || `live:${adapter.id}:${eventType}:${targetKey}:${nowIso}`,
       rawMeta: JSON.stringify({
         platform: adapter.id,
         beforeSignal: beforeState.signal,
@@ -304,19 +352,41 @@
     };
   }
 
+  function resolveLiveControl(control, groupContainer, scope, category) {
+    if (control.isConnected !== false) {
+      return control;
+    }
+    const selector = CATEGORY_SELECTORS[category];
+    if (!selector) return control;
+    const container =
+      (groupContainer && groupContainer.isConnected !== false ? groupContainer : null) ||
+      (scope && scope.isConnected !== false ? scope : null);
+    if (container && typeof container.querySelector === 'function') {
+      return container.querySelector(selector) || control;
+    }
+    return control;
+  }
+
   function watchControlTransition(control, beforeState, adapter) {
     if (pendingTransitions.has(control)) return;
 
+    const scope = control.closest(adapter.scopeSelector) || control;
+    const groupContainer = typeof control.closest === 'function' ? control.closest('[role="group"]') : null;
+
     const verifyAndEmit = () => {
-      const afterSignals = readSignals(control);
+      const currentControl = resolveLiveControl(control, groupContainer, scope, beforeState.category);
+      const afterSignals = readSignals(currentControl);
       const afterState = afterSignals ? adapter.classifyControlState(afterSignals) : null;
       const eventType = resolveTransitionEventType(beforeState, afterState);
       if (!eventType) return false;
 
       diagnostics.confirmedTransitions++;
       diagnostics.lastSignalAt = new Date().toISOString();
-      const payload = buildEventPayload(eventType, control, beforeState, afterState);
-      chrome.runtime.sendMessage({ type: 'XAL_RECORD_EVENT', event: payload }).catch(() => {});
+      const payload = buildEventPayload(eventType, currentControl, beforeState, afterState);
+      if (eventType === 'like' && payload.postId) {
+        scannedLikedPostIds.add(payload.postId);
+      }
+      sendMessageWithRetry({ type: 'XAL_RECORD_EVENT', event: payload });
       return true;
     };
 
@@ -329,7 +399,7 @@
     const timeoutId = window.setTimeout(() => {
       verifyAndEmit();
       cleanup();
-    }, 1400);
+    }, 2500);
 
     const cleanup = () => {
       observer.disconnect();
@@ -338,7 +408,6 @@
     };
 
     pendingTransitions.set(control, cleanup);
-    const scope = control.closest(adapter.scopeSelector) || control;
     observer.observe(scope, {
       attributes: true,
       childList: true,
@@ -350,6 +419,7 @@
   function handlePreAction(event) {
     const control = findActionControl(event.target);
     if (!control) return;
+    if (pendingTransitions.has(control)) return;
     const adapter = resolvePlatformObserver();
     const signals = readSignals(control);
     const state = signals ? adapter.classifyControlState(signals) : null;
@@ -363,10 +433,85 @@
     watchControlTransition(control, state, adapter);
   }
 
+  function scanVisibleLikedPosts() {
+    if (typeof document.querySelectorAll !== 'function') return { found: 0 };
+    const adapter = resolvePlatformObserver();
+    const unlikeBtns = document.querySelectorAll('article[data-testid="tweet"] [data-testid="unlike"]');
+    const events = [];
+    for (const btn of unlikeBtns) {
+      const postMeta = adapter.extractPostMetadata(btn);
+      if (!postMeta.postId || scannedLikedPostIds.has(postMeta.postId)) continue;
+      scannedLikedPostIds.add(postMeta.postId);
+      diagnostics.confirmedTransitions++;
+      diagnostics.lastSignalAt = new Date().toISOString();
+      events.push(
+        buildEventPayload(
+          'like',
+          btn,
+          { signal: 'scan:unlike' },
+          { signal: 'testid:unlike' },
+          `sync:${adapter.id}:like:post:${postMeta.postId}`
+        )
+      );
+    }
+    if (events.length > 0) {
+      sendMessageWithRetry({ type: 'XAL_RECORD_BATCH', events });
+    }
+    return { found: events.length };
+  }
+
+  function isOwnLikesPage() {
+    const path = (window.location?.pathname || '').toLowerCase();
+    const match = /^\/([a-z0-9_]{1,30})\/likes(?:$|\/)/i.exec(path);
+    if (!match) return false;
+    const { accountUsername } = readLoggedInAccount();
+    if (!accountUsername) return true;
+    return accountUsername.toLowerCase() === match[1];
+  }
+
+  let likesScanTimer = null;
+  function scheduleLikesPageScan() {
+    if (!isOwnLikesPage()) return;
+    if (likesScanTimer) return;
+    likesScanTimer = window.setTimeout(() => {
+      likesScanTimer = null;
+      scanVisibleLikedPosts();
+    }, 900);
+  }
+
+  function emitDiagnosticsHello(type = 'XAL_DIAGNOSTICS') {
+    const adapter = resolvePlatformObserver();
+    sendMessageWithRetry({
+      type,
+      diagnostics: {
+        ...diagnostics,
+        platform: adapter.id,
+        registeredPlatforms: PLATFORM_OBSERVERS.map((p) => p.id),
+        browser: detectBrowserName(navigator.userAgent),
+        url: window.location.origin,
+        reportedAt: new Date().toISOString(),
+      },
+    });
+  }
+
   document.addEventListener('pointerdown', handlePreAction, true);
+  document.addEventListener('click', handlePreAction, true);
   document.addEventListener(
     'keydown',
     (e) => {
+      const target = e.target;
+      const isEditable =
+        target &&
+        typeof target.closest === 'function' &&
+        Boolean(target.closest('input, textarea, [contenteditable="true"]'));
+      if (!isEditable && (e.key === 'l' || e.key === 'L')) {
+        const focusedArticle = document.activeElement?.closest?.('article[data-testid="tweet"], article');
+        const likeBtn = focusedArticle?.querySelector?.('[data-testid="like"], [data-testid="unlike"]');
+        if (likeBtn) {
+          handlePreAction({ target: likeBtn });
+        }
+        return;
+      }
       if (e.key === 'Enter' || e.key === ' ') {
         handlePreAction(e);
       }
@@ -374,20 +519,44 @@
     true
   );
 
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('scroll', scheduleLikesPageScan, { passive: true });
+    window.addEventListener('popstate', () => {
+      emitDiagnosticsHello('XAL_HELLO');
+      scheduleLikesPageScan();
+    });
+  }
+
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        emitDiagnosticsHello('XAL_HELLO');
+        scheduleLikesPageScan();
+      }
+    });
+  }
+
+  if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage?.addListener) {
+    chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if (message?.type === 'XAL_SCAN_LIKES') {
+        const res = scanVisibleLikedPosts();
+        sendResponse(res);
+        return false;
+      }
+      if (message?.type === 'XAL_PING') {
+        sendResponse({ ok: true, url: window.location.href });
+        return false;
+      }
+      return false;
+    });
+  }
+
+  if (typeof chrome !== 'undefined' && typeof chrome.runtime?.id === 'string') {
+    window.setTimeout(() => emitDiagnosticsHello('XAL_HELLO'), 120);
+  }
+  scheduleLikesPageScan();
+
   window.setInterval(() => {
-    const adapter = resolvePlatformObserver();
-    chrome.runtime
-      .sendMessage({
-        type: 'XAL_DIAGNOSTICS',
-        diagnostics: {
-          ...diagnostics,
-          platform: adapter.id,
-          registeredPlatforms: PLATFORM_OBSERVERS.map((p) => p.id),
-          browser: detectBrowserName(navigator.userAgent),
-          url: window.location.origin,
-          reportedAt: new Date().toISOString(),
-        },
-      })
-      .catch(() => {});
+    emitDiagnosticsHello('XAL_DIAGNOSTICS');
   }, 30000);
 })();

@@ -156,12 +156,21 @@ if errorlevel 1 goto :fail_rust
 echo [4/6] Checking MSVC C++ Build Tools...
 where cl >nul 2>nul
 if not errorlevel 1 goto :build_app
+set "VS_DIR="
+if exist "%ProgramFiles(x86)%\\Microsoft Visual Studio\\Installer\\vswhere.exe" (
+    for /f "usebackq delims=" %%V in (`"%ProgramFiles(x86)%\\Microsoft Visual Studio\\Installer\\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_DIR=%%V"
+)
+if defined VS_DIR if exist "%VS_DIR%\\VC\\Auxiliary\\Build\\vcvars64.bat" goto :load_vs_found
 if exist "%ProgramFiles%\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" goto :load_vs_bt64
 if exist "%ProgramFiles(x86)%\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" goto :load_vs_bt86
 if exist "%ProgramFiles%\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat" goto :load_vs_comm
 echo [WARN] MSVC C++ Build Tools not detected on PATH. Attempting winget install if needed...
 where winget >nul 2>nul
 if not errorlevel 1 winget install -e --id Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended" --accept-package-agreements --accept-source-agreements
+goto :build_app
+
+:load_vs_found
+call "%VS_DIR%\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul 2>nul
 goto :build_app
 
 :load_vs_bt64
@@ -181,6 +190,7 @@ if errorlevel 1 goto :fail_pushd
 
 set "VITE_CONFIG_NATIVE_IGNORE_WARNING=true"
 set "CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse"
+set "CL=/MP"
 if defined NUMBER_OF_PROCESSORS set "CARGO_BUILD_JOBS=%NUMBER_OF_PROCESSORS%"
 
 if not exist "node_modules\\vite\\bin\\vite.js" goto :do_npm_install
@@ -215,16 +225,21 @@ set "BUILT_EXE=%BUILD_DIR%\\src-tauri\\target\\release\\Memor.exe"
 if not exist "%BUILT_EXE%" goto :fail_missing_exe
 
 if not exist "%DOWNLOADS_DIR%" mkdir "%DOWNLOADS_DIR%"
-copy /Y "%BUILT_EXE%" "%DOWNLOADS_DIR%\\Memor.exe" >nul 2>nul
-if not errorlevel 1 goto :copied_ok
-echo [WARN] Memor.exe is currently running. Writing Memor-new.exe instead...
-copy /Y "%BUILT_EXE%" "%DOWNLOADS_DIR%\\Memor-new.exe" >nul
-if errorlevel 1 goto :fail_copy
-echo [DONE] Output copied to %DOWNLOADS_DIR%\\Memor-new.exe
-goto :refresh_icons
+set "DEST_EXE=%DOWNLOADS_DIR%\\Memor.exe"
+if exist "%DOWNLOADS_DIR%\\Memor-new.exe" del /F /Q "%DOWNLOADS_DIR%\\Memor-new.exe" >nul 2>nul
+if not exist "%DEST_EXE%" goto :do_copy_exe
+del /F /Q "%DEST_EXE%" >nul 2>nul
+if not exist "%DEST_EXE%" goto :do_copy_exe
+echo [INFO] Closing running Memor.exe to replace binary cleanly...
+taskkill /F /IM Memor.exe >nul 2>nul
+timeout /t 1 /nobreak >nul
+del /F /Q "%DEST_EXE%" >nul 2>nul
+if exist "%DEST_EXE%" goto :fail_copy
 
-:copied_ok
-echo [DONE] Output copied to %DOWNLOADS_DIR%\\Memor.exe
+:do_copy_exe
+copy /Y "%BUILT_EXE%" "%DEST_EXE%" >nul
+if errorlevel 1 goto :fail_copy
+echo [DONE] Replaced %DEST_EXE% cleanly.
 
 :refresh_icons
 where ie4uinit.exe >nul 2>nul

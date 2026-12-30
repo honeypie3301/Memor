@@ -38,10 +38,13 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
 ] }
-winreg = "0.52"
 
 [profile.release]
 opt-level = 3
 lto = false
 strip = true
 panic = "abort"
+codegen-units = 16
+
+[profile.release.build-override]
+opt-level = 0
