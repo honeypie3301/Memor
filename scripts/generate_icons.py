@@ -106,92 +106,116 @@ def point_in_segment_dist(px: float, py: float, x1: float, y1: float, x2: float,
 
 
 def render_desktop_snapped(size: int) -> list[list[tuple[int, int, int, int]]]:
-    """Exact integer pixel-snapped monogram 'M' for small taskbar sizes (16..64px)."""
+    """Exact integer pixel-snapped monogram 'M' matching Folio/Redacta/Indexa Explorer icons."""
     canvas = rgba_canvas(size, (0, 0, 0, 255))
     border_col = (0x2E, 0x2E, 0x2E, 255)
     white = (255, 255, 255, 255)
 
-    margin = 1 if size >= 16 else 0
-    draw_rect_border(canvas, margin, margin, size - 2 * margin, size - 2 * margin, 1, border_col)
+    # Flush 1px border on edge pixels (margin = 0) matches Folio.exe / Redacta.exe / Indexa.exe
+    draw_rect_border(canvas, 0, 0, size, size, 1, border_col)
 
-    # Underline bar
-    bar_h = 1 if size <= 32 else 2
-    bar_w = max(8, round(size * 0.48))
-    if (size - bar_w) % 2 != 0:
-        bar_w -= 1
+    # Exact baseline & cap-height presets calibrated to Indexa 16/24/32 frames
+    presets = {
+        16: (3, 11, 13, 8, 1, 4, 11, 1, 1),
+        20: (4, 14, 16, 10, 1, 5, 14, 1, 1),
+        24: (5, 17, 19, 12, 1, 6, 17, 1, 1),
+        32: (6, 23, 26, 16, 1, 8, 23, 2, 1),
+        40: (8, 29, 33, 20, 1, 10, 29, 2, 2),
+        48: (9, 35, 39, 24, 1, 12, 35, 2, 2),
+        64: (13, 46, 52, 32, 2, 16, 47, 3, 2),
+    }
+    if size in presets:
+        top_y, bot_y, bar_y, bar_w, bar_h, left_x, right_x, stem_r, serif_h = presets[size]
+    else:
+        top_y = round(size * 0.20)
+        bot_y = round(size * 0.72)
+        bar_y = round(size * 0.81)
+        bar_w = round(size * 0.50)
+        bar_h = max(1, round(size * 0.035))
+        left_x = round(size * 0.25)
+        right_x = size - 1 - left_x
+        stem_r = max(1, round(size * 0.05))
+        serif_h = max(1, round(size * 0.03))
+
     bar_x = (size - bar_w) // 2
-    bar_y = round(size * 0.82)
     fill_rect(canvas, bar_x, bar_y, bar_w, bar_h, white)
 
-    # Monogram 'M' bounding box above underline bar
-    top_y = max(margin + 2, round(size * 0.19))
-    bot_y = bar_y - max(2, round(size * 0.11))
-    left_x = max(margin + 2, round(size * 0.22))
-    right_x = size - 1 - left_x
-    if right_x <= left_x + 3:
-        right_x = left_x + 4
+    stem_l = 1 if size <= 48 else 2
+    fill_rect(canvas, left_x, top_y, stem_l, bot_y - top_y + 1, white)
+    fill_rect(canvas, right_x - stem_r + 1, top_y, stem_r, bot_y - top_y + 1, white)
 
-    stem_w = 1 if size <= 24 else 2
-    fill_rect(canvas, left_x, top_y, stem_w, bot_y - top_y + 1, white)
-    fill_rect(canvas, right_x - stem_w + 1, top_y, stem_w, bot_y - top_y + 1, white)
-
-    # Symmetric V diagonals meeting at bottom center
-    diag_thick = 1 if size <= 32 else 2
+    # Symmetric crisp V diagonals meeting cleanly above baseline
+    diag_l = 1 if size <= 24 else (2 if size <= 48 else 3)
+    diag_r = 1 if size <= 48 else 2
     span_y = max(1, bot_y - top_y)
     mid_left = (size // 2) - 1
     mid_right = size // 2
-    l_start = left_x + stem_w - 1
+    l_start = left_x
+    r_start = right_x - stem_r + 1
     for y in range(top_y, bot_y + 1):
         t = (y - top_y) / span_y
         xl = round(l_start + t * (mid_left - l_start))
-        xr = size - 1 - xl
-        for dx in range(diag_thick):
+        xr = round(r_start - t * (r_start - mid_right))
+        for dx in range(diag_l):
             set_px(canvas, xl + dx, y, white)
+        for dx in range(diag_r):
             set_px(canvas, xr - dx, y, white)
-    # Connect center vertex cleanly
-    set_px(canvas, mid_left, bot_y, white)
-    set_px(canvas, mid_right, bot_y, white)
 
-    # Crisp 1px/2px horizontal serifs
-    serif_w = 3 if size <= 24 else (4 if size <= 40 else 5)
-    serif_h = 1 if size <= 40 else 2
-    out_pad = 1
-    ls = max(margin + 1, left_x - out_pad)
-    rs = size - ls - serif_w
-    fill_rect(canvas, ls, top_y, serif_w, serif_h, white)
-    fill_rect(canvas, rs, top_y, serif_w, serif_h, white)
-    fill_rect(canvas, ls, bot_y - serif_h + 1, serif_w, serif_h, white)
-    fill_rect(canvas, rs, bot_y - serif_h + 1, serif_w, serif_h, white)
+    # Clean hairline horizontal serifs without inner diagonal collisions
+    out_pad = 1 if size <= 32 else 2
+    in_pad = 1 if size <= 24 else 2
+    # Left top/bottom serif
+    fill_rect(canvas, max(2, left_x - out_pad), top_y, out_pad + stem_l, serif_h, white)
+    fill_rect(canvas, max(2, left_x - out_pad), bot_y - serif_h + 1, out_pad + stem_l + in_pad, serif_h, white)
+    # Right top/bottom serif
+    fill_rect(canvas, right_x - stem_r + 1, top_y, stem_r + out_pad, serif_h, white)
+    fill_rect(canvas, right_x - stem_r + 1 - in_pad, bot_y - serif_h + 1, stem_r + out_pad + in_pad, serif_h, white)
 
     return canvas
 
 
+def _point_in_poly(px: float, py: float, poly: list[tuple[float, float]]) -> bool:
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-9) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
 def render_desktop_supersampled(size: int) -> list[list[tuple[int, int, int, int]]]:
-    """4x supersampled editorial serif 'M' monogram for 128px and 256px."""
+    """4x supersampled editorial serif 'M' monogram matching Indexa/Folio baseline (y=51..194, bar=210)."""
     ss = 4
     canvas = rgba_canvas(size, (0, 0, 0, 255))
     border_col = (0x2E, 0x2E, 0x2E)
+
+    # Crisp vector polygons for Times-proportioned 'M' matching Indexa's y=51..194 bounds
+    # Left thin stem (x=66..75), thick left diagonal (x=66..80 -> 122..135),
+    # thin right diagonal (122..135 -> 173..181), thick right stem (x=173..190)
+    m_polys = [
+        # Top-left serif + left stem
+        [(52.0, 51.0), (80.0, 51.0), (80.0, 55.0), (75.0, 55.0), (75.0, 190.0), (88.0, 190.0), (88.0, 194.0), (52.0, 194.0), (52.0, 190.0), (65.0, 190.0), (65.0, 55.0), (52.0, 55.0)],
+        # Left thick diagonal (top-left outer to bottom vertex)
+        [(65.0, 51.0), (80.0, 51.0), (133.0, 180.0), (125.0, 194.0)],
+        # Right thin diagonal (bottom vertex to top-right inner)
+        [(125.0, 194.0), (121.0, 185.0), (174.0, 51.0), (183.0, 51.0)],
+        # Top-right serif + right thick stem
+        [(172.0, 51.0), (204.0, 51.0), (204.0, 55.0), (190.0, 55.0), (190.0, 190.0), (204.0, 190.0), (204.0, 194.0), (160.0, 194.0), (160.0, 190.0), (173.0, 190.0), (173.0, 55.0), (172.0, 55.0)],
+    ]
 
     def sample_256(u: float, v: float) -> tuple[int, int, int]:
         if (6.0 <= u < 250.0 and 6.0 <= v < 250.0) and not (10.0 <= u < 246.0 and 10.0 <= v < 246.0):
             return border_col
         if 66.0 <= u < 190.0 and 210.0 <= v < 220.0:
             return (255, 255, 255)
-
-        in_m = False
-        if 50.0 <= v <= 185.0:
-            if (62.0 <= u <= 70.0) or (182.0 <= u <= 198.0):
-                in_m = True
-            d_left = point_in_segment_dist(u, v, 67.0, 52.0, 128.0, 184.0)
-            d_right = point_in_segment_dist(u, v, 128.0, 184.0, 189.0, 52.0)
-            if d_left <= 7.5 or d_right <= 3.8:
-                in_m = True
-        if 48.0 <= v <= 54.0 and ((48.0 <= u <= 72.0) or (182.0 <= u <= 208.0)):
-            in_m = True
-        if 181.0 <= v <= 187.0 and ((48.0 <= u <= 84.0) or (168.0 <= u <= 210.0)):
-            in_m = True
-
-        return (255, 255, 255) if in_m else (0, 0, 0)
+        for poly in m_polys:
+            if _point_in_poly(u, v, poly):
+                return (255, 255, 255)
+        return (0, 0, 0)
 
     scale = 256.0 / size
     for y in range(size):
@@ -217,7 +241,7 @@ def render_extension_icon(size: int) -> list[list[tuple[int, int, int, int]]]:
     white = (255, 255, 255, 255)
 
     border_t = 1 if size <= 48 else 2
-    border_m = 1 if size <= 48 else 3
+    border_m = 0 if size <= 48 else 3
     draw_rect_border(canvas, border_m, border_m, size - 2 * border_m, size - 2 * border_m, border_t, border_col)
 
     if size in (16, 32, 48):
@@ -238,7 +262,6 @@ def render_extension_icon(size: int) -> list[list[tuple[int, int, int, int]]]:
         notch_depth = 3 * k
         for y in range(bm_y0, bm_y1):
             for x in range(bm_x0, bm_x1):
-                # Bottom notch triangle: from bottom corners up to center peak (mid_x, bm_y1 - 1 - notch_depth)
                 dist_from_center = abs(x - mid_x)
                 half_span = (bm_x1 - bm_x0 - 1) / 2.0
                 notch_y = (bm_y1 - 1 - notch_depth) + notch_depth * (dist_from_center / max(1.0, half_span))
@@ -275,10 +298,10 @@ def render_extension_icon(size: int) -> list[list[tuple[int, int, int, int]]]:
 
 
 def write_svg_assets() -> None:
-    desktop_svg = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" shape-rendering="geometricPrecision">
+    desktop_svg = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
   <rect width="256" height="256" fill="#000000"/>
   <rect x="6" y="6" width="244" height="244" fill="none" stroke="#2E2E2E" stroke-width="4"/>
-  <text x="128" y="184" text-anchor="middle" fill="#FFFFFF" font-family="Times New Roman, Times, Georgia, serif" font-size="186" font-weight="400">M</text>
+  <path fill="#FFFFFF" d="M52 51H80L127 168L174 51H204V55H190V190H204V194H160V190H173V67L125 194L75 67V190H88V194H52V190H65V55H52Z"/>
   <rect x="66" y="210" width="124" height="10" fill="#FFFFFF"/>
 </svg>
 """

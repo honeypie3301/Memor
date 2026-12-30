@@ -68,42 +68,36 @@ def collect_project_files() -> list[tuple[str, bytes, str]]:
     return result
 
 
-def build_extractor_ps_encoded() -> str:
-    ps = """$ErrorActionPreference = 'Stop'
-$batPath = $env:MEMOR_BAT_PATH
-$buildDir = $env:MEMOR_BUILD_DIR
-$lines = [System.IO.File]::ReadAllLines($batPath)
-$start = [Array]::IndexOf($lines, ':::PAYLOAD_START:::') + 1
-$end = [Array]::IndexOf($lines, ':::PAYLOAD_END:::')
-if ($start -le 0 -or $end -le $start) {
-  throw 'Embedded payload markers missing'
-}
-$sha256 = [System.Security.Cryptography.SHA256]::Create()
-for ($i = $start; $i -lt $end; $i++) {
-  $line = $lines[$i]
-  if ([string]::IsNullOrWhiteSpace($line)) { continue }
-  $parts = $line.Split('|', 3)
-  $rel = $parts[0]
-  $expected = $parts[1]
-  $b64 = $parts[2]
-  $dest = Join-Path $buildDir ($rel -replace '/', '\\')
-  $parent = Split-Path $dest -Parent
-  if (-not (Test-Path -LiteralPath $parent)) {
-    New-Item -ItemType Directory -Force -Path $parent | Out-Null
-  }
-  $bytes = [Convert]::FromBase64String($b64)
-  $writeFile = $true
-  if (Test-Path -LiteralPath $dest) {
-    $existing = [System.IO.File]::ReadAllBytes($dest)
-    $hash = ([BitConverter]::ToString($sha256.ComputeHash($existing))).Replace('-', '').ToLower()
-    if ($hash -eq $expected) { $writeFile = $false }
-  }
-  if ($writeFile) {
-    [System.IO.File]::WriteAllBytes($dest, $bytes)
-  }
-}
-"""
-    return base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+def build_extractor_ps_command() -> str:
+    # Kept strictly free of double quotes ("), exclamation marks (!), and percent signs (%)
+    # so cmd.exe passes it verbatim inside outer "..." without EnableDelayedExpansion issues.
+    cmd = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$lines = [System.IO.File]::ReadAllLines($env:MEMOR_BAT_PATH); "
+        "$s = [Array]::IndexOf($lines, ':::PAYLOAD_START:::') + 1; "
+        "$e = [Array]::IndexOf($lines, ':::PAYLOAD_END:::'); "
+        "if ($s -le 0 -or $e -le $s) { throw 'Embedded payload markers missing' }; "
+        "$sha = [System.Security.Cryptography.SHA256]::Create(); "
+        "for ($i = $s; $i -lt $e; $i++) { "
+        "$ln = $lines[$i]; "
+        "if ([string]::IsNullOrWhiteSpace($ln)) { continue }; "
+        "$p = $ln.Split('|', 3); "
+        "$dest = Join-Path $env:MEMOR_BUILD_DIR ($p[0] -replace '/', '\\'); "
+        "$dir = Split-Path $dest -Parent; "
+        "if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }; "
+        "$bytes = [Convert]::FromBase64String($p[2]); "
+        "$w = $true; "
+        "if (Test-Path -LiteralPath $dest) { "
+        "$h = ([BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes($dest)))).Replace('-', '').ToLower(); "
+        "if ($h -eq $p[1]) { $w = $false } "
+        "}; "
+        "if ($w) { [System.IO.File]::WriteAllBytes($dest, $bytes) } "
+        "}"
+    )
+    for forbidden in ('"', "!", "%", "\n", "\r"):
+        if forbidden in cmd:
+            raise ValueError(f"Forbidden character {forbidden!r} in PowerShell command")
+    return cmd
 
 
 def build_bat_content() -> str:
@@ -114,7 +108,7 @@ def build_bat_content() -> str:
         payload_lines.append(f"{rel}|{sha}|{b64}")
 
     payload_block = "\n".join(payload_lines)
-    encoded_ps = build_extractor_ps_encoded()
+    ps_cmd = build_extractor_ps_command()
 
     bat = f"""@echo off
 setlocal EnableExtensions
@@ -131,123 +125,170 @@ echo ================================================================
 echo Target build directory: %BUILD_DIR%
 
 if not exist "%BUILD_DIR%" mkdir "%BUILD_DIR%"
+if errorlevel 1 goto :fail_mkdir
 
-powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded_ps}
-if errorlevel 1 (
-  echo [ERROR] Failed extracting embedded project files.
-  pause
-  exit /b 1
-)
+echo [1/6] Extracting embedded source files...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "{ps_cmd}"
+if errorlevel 1 goto :fail_extract
 
+echo [2/6] Checking Node.js...
 where node >nul 2>nul
-if errorlevel 1 (
-  echo [INFO] Node.js not found. Attempting installation via winget...
-  where winget >nul 2>nul
-  if not errorlevel 1 (
-    winget install -e --id OpenJS.NodeJS.LTS --accept-package-agreements --accept-source-agreements
-  )
-  set "PATH=%ProgramFiles%\\nodejs;%PATH%"
-)
+if not errorlevel 1 goto :check_rust
+echo [INFO] Node.js not found. Attempting installation via winget...
+where winget >nul 2>nul
+if not errorlevel 1 winget install -e --id OpenJS.NodeJS.LTS --accept-package-agreements --accept-source-agreements
+set "PATH=%ProgramFiles%\\nodejs;%PATH%"
 where node >nul 2>nul
-if errorlevel 1 (
-  echo [ERROR] Node.js LTS is required. Install from https://nodejs.org and re-run.
-  pause
-  exit /b 1
-)
+if errorlevel 1 goto :fail_node
 
+:check_rust
+echo [3/6] Checking Rust toolchain...
 where cargo >nul 2>nul
-if errorlevel 1 (
-  echo [INFO] Rust toolchain not found. Attempting installation via winget...
-  where winget >nul 2>nul
-  if not errorlevel 1 (
-    winget install -e --id Rustlang.Rustup --accept-package-agreements --accept-source-agreements
-  )
-  set "PATH=%USERPROFILE%\\.cargo\\bin;%PATH%"
-)
+if not errorlevel 1 goto :check_msvc
+echo [INFO] Rust toolchain not found. Attempting installation via winget...
+where winget >nul 2>nul
+if not errorlevel 1 winget install -e --id Rustlang.Rustup --accept-package-agreements --accept-source-agreements
+set "PATH=%USERPROFILE%\\.cargo\\bin;%PATH%"
 where cargo >nul 2>nul
-if errorlevel 1 (
-  echo [ERROR] Rust (rustup/cargo) is required. Install from https://rustup.rs and re-run.
-  pause
-  exit /b 1
-)
+if errorlevel 1 goto :fail_rust
 
+:check_msvc
+echo [4/6] Checking MSVC C++ Build Tools...
 where cl >nul 2>nul
-if errorlevel 1 (
-  if exist "%ProgramFiles(x86)%\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" (
-    call "%ProgramFiles(x86)%\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
-  ) else if exist "%ProgramFiles%\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat" (
-    call "%ProgramFiles%\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat"
-  ) else (
-    echo [WARN] MSVC C++ Build Tools not detected on PATH. Attempting winget install if needed...
-    where winget >nul 2>nul
-    if not errorlevel 1 (
-      winget install -e --id Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended" --accept-package-agreements --accept-source-agreements
-    )
-  )
-)
+if not errorlevel 1 goto :build_app
+if exist "%ProgramFiles%\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" goto :load_vs_bt64
+if exist "%ProgramFiles(x86)%\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" goto :load_vs_bt86
+if exist "%ProgramFiles%\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat" goto :load_vs_comm
+echo [WARN] MSVC C++ Build Tools not detected on PATH. Attempting winget install if needed...
+where winget >nul 2>nul
+if not errorlevel 1 winget install -e --id Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended" --accept-package-agreements --accept-source-agreements
+goto :build_app
 
+:load_vs_bt64
+call "%ProgramFiles%\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
+goto :build_app
+
+:load_vs_bt86
+call "%ProgramFiles(x86)%\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
+goto :build_app
+
+:load_vs_comm
+call "%ProgramFiles%\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat"
+
+:build_app
 pushd "%BUILD_DIR%"
+if errorlevel 1 goto :fail_pushd
 
-if not exist "node_modules" (
-  echo [INFO] Installing npm dependencies...
-  call npm install --legacy-peer-deps --no-audit --no-fund
-  if errorlevel 1 (
-    echo [ERROR] npm install failed.
-    popd
-    pause
-    exit /b 1
-  )
-)
+set "VITE_CONFIG_NATIVE_IGNORE_WARNING=true"
+set "CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse"
+if defined NUMBER_OF_PROCESSORS set "CARGO_BUILD_JOBS=%NUMBER_OF_PROCESSORS%"
 
-echo [INFO] Building React frontend...
+if not exist "node_modules\\vite\\bin\\vite.js" goto :do_npm_install
+if not exist "node_modules\\.memor_pkg.json" goto :do_npm_install
+fc /b "package.json" "node_modules\\.memor_pkg.json" >nul 2>nul
+if not errorlevel 1 goto :vite_build
+
+:do_npm_install
+echo [5/6] Installing npm dependencies...
+call npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund --prefer-offline
+if errorlevel 1 goto :fail_npm
+copy /Y "package.json" "node_modules\\.memor_pkg.json" >nul 2>nul
+
+:vite_build
+echo [5/6] Building React frontend...
 call npm run build
-if errorlevel 1 (
-  echo [ERROR] Vite build failed.
-  popd
-  pause
-  exit /b 1
-)
+if errorlevel 1 goto :fail_vite
 
-echo [INFO] Building Memor.exe with Cargo...
+echo [6/6] Building Memor.exe with Cargo...
 pushd "src-tauri"
-cargo build --release
-if errorlevel 1 (
-  echo [WARN] Online Cargo build failed, retrying with --offline...
-  cargo build --release --offline
-  if errorlevel 1 (
-    echo [ERROR] Cargo release build failed.
-    popd
-    popd
-    pause
-    exit /b 1
-  )
-)
+if errorlevel 1 goto :fail_cargo
+cargo build --release --features custom-protocol
+if not errorlevel 1 goto :cargo_ok
+echo [WARN] Online Cargo build failed, retrying with --offline...
+cargo build --release --offline --features custom-protocol
+if errorlevel 1 goto :fail_cargo_pop
+
+:cargo_ok
 popd
 
 set "BUILT_EXE=%BUILD_DIR%\\src-tauri\\target\\release\\Memor.exe"
-if not exist "%BUILT_EXE%" (
-  echo [ERROR] Expected binary not found at %BUILT_EXE%
-  popd
-  pause
-  exit /b 1
-)
+if not exist "%BUILT_EXE%" goto :fail_missing_exe
 
 if not exist "%DOWNLOADS_DIR%" mkdir "%DOWNLOADS_DIR%"
 copy /Y "%BUILT_EXE%" "%DOWNLOADS_DIR%\\Memor.exe" >nul 2>nul
-if errorlevel 1 (
-  echo [WARN] Memor.exe is currently running. Writing Memor-new.exe instead...
-  copy /Y "%BUILT_EXE%" "%DOWNLOADS_DIR%\\Memor-new.exe" >nul
-)
+if not errorlevel 1 goto :copied_ok
+echo [WARN] Memor.exe is currently running. Writing Memor-new.exe instead...
+copy /Y "%BUILT_EXE%" "%DOWNLOADS_DIR%\\Memor-new.exe" >nul
+if errorlevel 1 goto :fail_copy
+echo [DONE] Output copied to %DOWNLOADS_DIR%\\Memor-new.exe
+goto :refresh_icons
 
-where ie4uinit.exe >nul 2>nul
-if not errorlevel 1 (
-  ie4uinit.exe -show
-)
-
+:copied_ok
 echo [DONE] Output copied to %DOWNLOADS_DIR%\\Memor.exe
+
+:refresh_icons
+where ie4uinit.exe >nul 2>nul
+if not errorlevel 1 ie4uinit.exe -show
 popd
 pause
 exit /b 0
+
+:fail_mkdir
+echo [ERROR] Could not create build directory: %BUILD_DIR%
+pause
+exit /b 1
+
+:fail_extract
+echo [ERROR] Failed extracting embedded project files.
+pause
+exit /b 1
+
+:fail_node
+echo [ERROR] Node.js LTS is required. Install from https://nodejs.org and re-run.
+pause
+exit /b 1
+
+:fail_rust
+echo [ERROR] Rust (rustup/cargo) is required. Install from https://rustup.rs and re-run.
+pause
+exit /b 1
+
+:fail_pushd
+echo [ERROR] Could not switch to build directory: %BUILD_DIR%
+pause
+exit /b 1
+
+:fail_npm
+echo [ERROR] npm install failed.
+popd
+pause
+exit /b 1
+
+:fail_vite
+echo [ERROR] Vite build failed.
+popd
+pause
+exit /b 1
+
+:fail_cargo_pop
+popd
+:fail_cargo
+echo [ERROR] Cargo release build failed.
+popd
+pause
+exit /b 1
+
+:fail_missing_exe
+echo [ERROR] Expected binary not found at %BUILT_EXE%
+popd
+pause
+exit /b 1
+
+:fail_copy
+echo [ERROR] Could not copy built Memor.exe into %DOWNLOADS_DIR%
+popd
+pause
+exit /b 1
 
 :::PAYLOAD_START:::
 {payload_block}

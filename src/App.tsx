@@ -343,53 +343,47 @@ export default function App() {
       : `Memor Sight bridge offline (port ${diagnostics.bridgePort}) · SQLite WAL`
     : 'Web preview mode · IndexedDB local storage · Run Windows Memor.exe for live SQLite & Memor Sight bridge';
 
+  const activeNavLabel = NAV_ITEMS.find((item) => item.id === section)?.label ?? 'Dashboard';
+
   return (
-    <div className="h-dvh w-full bg-black text-white p-1.5 sm:p-2 flex flex-col overflow-hidden">
-      <div className="flex-1 min-h-0 flex flex-col border border-neutral-800 bg-black overflow-hidden">
-        <header className="h-12 px-3 sm:px-4 border-b border-neutral-800 bg-black flex items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
+    <div className="min-h-dvh md:h-dvh w-full bg-black text-white p-0 md:p-2 flex flex-col overflow-x-hidden">
+      <div className="relative flex-1 min-h-0 flex flex-col border border-neutral-800 bg-black overflow-hidden">
+        <header className="border-b border-neutral-800 px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2 bg-black shrink-0">
+          <div className="flex items-center gap-4 min-w-0">
             <button
               type="button"
               onClick={navigateToLanding}
-              className="font-editorial text-xl sm:text-2xl font-normal leading-none text-white hover:text-neutral-300 whitespace-nowrap truncate cursor-pointer"
+              className="font-editorial font-normal text-2xl leading-none text-white hover:text-neutral-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               Memor
             </button>
-            <div className="hidden md:flex items-center gap-3 pl-3 border-l border-neutral-800 font-mono text-[11px] text-neutral-500 tabular-nums whitespace-nowrap">
-              <span>{stats.totalRecords.toLocaleString()} records</span>
-              <span aria-hidden="true">·</span>
-              <span>{stats.pendingSyncCount} pending</span>
-              <span aria-hidden="true">·</span>
-              <span>
-                {isDesktop && diagnostics.bridgeListening
-                  ? `127.0.0.1:${diagnostics.bridgePort}`
-                  : 'Bridge offline'}
+            <div className="hidden sm:flex items-center gap-3 border-l border-neutral-800 pl-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => setSection('extension')}
+                className="text-[11px] text-neutral-400 hover:text-white transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Puzzle className="w-3 h-3" strokeWidth={1.6} />
+                <span>
+                  {isDesktop && diagnostics.bridgeListening
+                    ? `127.0.0.1:${diagnostics.bridgePort}`
+                    : 'Bridge Offline'}
+                </span>
+              </button>
+              <span className="font-mono text-[11px] text-neutral-500 tabular-nums whitespace-nowrap">
+                {stats.totalRecords.toLocaleString()} records · {stats.pendingSyncCount} pending
               </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => setSection('import')}
-              className={`hidden sm:inline-flex items-center h-8 px-2.5 border text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                section === 'import'
-                  ? 'border-white bg-white text-black font-medium'
-                  : 'border-neutral-800 bg-black text-neutral-200 hover:border-neutral-500 hover:text-white'
-              }`}
+              className="h-8 px-2.5 border border-neutral-800 bg-black text-xs text-neutral-200 hover:border-neutral-500 hover:text-white transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Import Archive
-            </button>
-            <button
-              type="button"
-              onClick={() => setSection('extension')}
-              className={`hidden sm:inline-flex items-center h-8 px-2.5 border text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                section === 'extension'
-                  ? 'border-white bg-white text-black font-medium'
-                  : 'border-neutral-800 bg-black text-neutral-200 hover:border-neutral-500 hover:text-white'
-              }`}
-            >
-              Extension
+              <Upload className="w-3.5 h-3.5" strokeWidth={1.6} />
+              <span>Import .zip</span>
             </button>
             {!isDesktop && (
               <button
@@ -407,31 +401,46 @@ export default function App() {
         <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
           <nav
             aria-label="Workspace navigation"
-            className="md:w-56 shrink-0 border-b md:border-b-0 md:border-r border-neutral-800 bg-[#0a0a0a] flex flex-col justify-between"
+            className="md:w-[240px] shrink-0 border-b md:border-b-0 md:border-r border-neutral-800 bg-black flex flex-col justify-between"
           >
-            <div className="grid grid-cols-3 sm:grid-cols-5 md:flex md:flex-col">
+            <div className="grid grid-cols-3 sm:grid-cols-5 md:flex md:flex-col divide-y-0 md:divide-y md:divide-neutral-900">
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const active = section === item.id;
+                const countText =
+                  item.id === 'activity'
+                    ? stats.totalRecords.toLocaleString()
+                    : item.id === 'import'
+                      ? String(importRuns.length)
+                      : item.id === 'extension'
+                        ? String(stats.pendingSyncCount)
+                        : null;
                 return (
                   <button
                     key={item.id}
                     type="button"
                     onClick={() => setSection(item.id)}
-                    className={`px-3 md:px-4 py-2.5 md:py-3 text-xs flex items-center justify-center md:justify-start gap-2 whitespace-nowrap shrink-0 border-r border-b md:border-r-0 border-neutral-900 text-left cursor-pointer ${
+                    className={`px-3 py-2.5 text-xs flex items-center justify-center md:justify-between gap-2 whitespace-nowrap shrink-0 border-r border-b md:border-r-0 md:border-b-0 border-neutral-900 text-left transition-colors cursor-pointer ${
                       active
                         ? 'bg-neutral-900 text-white font-medium'
-                        : 'bg-transparent text-neutral-400 hover:bg-neutral-950 hover:text-white'
+                        : 'bg-black text-neutral-300 hover:bg-neutral-950 hover:text-white'
                     }`}
                   >
-                    <Icon className="w-3.5 h-3.5 shrink-0" strokeWidth={1.6} />
-                    <span>{item.label}</span>
+                    <span className="flex items-center gap-2 min-w-0">
+                      <Icon className="w-3.5 h-3.5 shrink-0" strokeWidth={1.6} />
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {countText !== null && (
+                      <span className="hidden md:inline font-mono text-[10.5px] text-neutral-500 tabular-nums shrink-0">
+                        {countText}
+                      </span>
+                    )}
                   </button>
                 );
               })}
             </div>
 
-            <div className="hidden md:block p-4 border-t border-neutral-800 font-mono text-[10.5px] text-neutral-500 space-y-1.5">
+            <div className="hidden md:block p-3 border-t border-neutral-800 bg-black font-mono text-[10.5px] text-neutral-500 space-y-1.5">
               <div className="uppercase tracking-[0.08em] text-neutral-400">Local Vault</div>
               <div className="flex items-center justify-between gap-2 tabular-nums">
                 <span>Stored</span>
@@ -450,10 +459,21 @@ export default function App() {
             </div>
           </nav>
 
-          <main className="relative flex-1 min-w-0 min-h-0 bg-black flex flex-col overflow-hidden">
-            <div className="pointer-events-none absolute inset-0 bg-quota-pattern opacity-60" />
-            <div className="relative z-10 flex-1 overflow-y-auto p-4 sm:p-6">
-              <div className="w-full">
+          <main className="flex-1 min-w-0 min-h-0 flex flex-col bg-[#0a0a0a] overflow-hidden">
+            <div className="border-b border-neutral-800 bg-black px-3 sm:px-5 py-2 flex items-center justify-between gap-4 shrink-0">
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-[10.5px] uppercase tracking-[0.08em] text-neutral-400">
+                  {activeNavLabel}
+                </span>
+              </div>
+              <span className="font-mono text-[10.5px] text-neutral-500 tabular-nums">
+                {stats.liveRecords.toLocaleString()} live · {stats.archiveRecords.toLocaleString()} archive
+              </span>
+            </div>
+
+            <div className="relative flex-1 min-h-0 overflow-y-auto bg-[#0a0a0a]">
+              <div className="pointer-events-none fixed md:absolute inset-0 bg-quota-pattern opacity-45" />
+              <div className="relative z-10 p-4 sm:p-6">
                 {section === 'dashboard' && (
                   <DashboardView
                     stats={stats}
@@ -507,7 +527,7 @@ export default function App() {
           </main>
         </div>
 
-        <footer className="h-7 px-3 border-t border-neutral-800 bg-black flex items-center justify-between gap-4 shrink-0 font-mono text-[11px] text-neutral-500">
+        <footer className="h-7 px-3 sm:px-5 border-t border-neutral-800 bg-black flex items-center justify-between gap-4 shrink-0 font-mono text-[11px] text-neutral-500">
           <span className="truncate">{statusLeftText}</span>
           <span className="shrink-0 tabular-nums">
             {stats.pendingSyncCount} pending · {stats.totalRecords.toLocaleString()} total
