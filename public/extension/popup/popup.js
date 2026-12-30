@@ -21,7 +21,7 @@ async function refreshStatus() {
   const status = await chrome.runtime.sendMessage({ type: 'XAL_GET_STATUS' });
   if (!status) return;
 
-  const version = status.extensionVersion || '1.0.3';
+  const version = status.extensionVersion || '1.0.5';
   browserTag.textContent = `${status.browser || 'chromium'} · v${version}`;
   statusVal.textContent =
     status.lastSyncStatus === 'connected'
@@ -37,6 +37,9 @@ async function refreshStatus() {
   }
   if (status.lastError) {
     noticeBox.textContent = `${status.lastError} | ID: ${status.extensionId}`;
+  } else if (status.rebuildCheckpoint?.activePhase && status.rebuildCheckpoint.activePhase !== 'idle') {
+    const dest = status.rebuildCheckpoint.destinationHandle ? ` (@${status.rebuildCheckpoint.destinationHandle})` : '';
+    noticeBox.textContent = `Account Rebuild: ${status.rebuildCheckpoint.activePhase}${dest} | v${version}`;
   } else if (status.lastBackfillStatus?.message) {
     noticeBox.textContent = `${status.lastBackfillStatus.message} | v${version}`;
   } else {

@@ -110,6 +110,8 @@ export async function executeSyncCycle({
       }
       const healthJson = await healthResp.json().catch(() => null);
       const backfillRequested = Boolean(healthJson?.backfillRequested);
+      const rebuildRequested = Boolean(healthJson?.rebuildRequested);
+      const accountCheckRequested = Boolean(healthJson?.accountCheckRequested);
       const now = new Date().toISOString();
       await saveStorage({
         lastSyncStatus: 'connected',
@@ -117,12 +119,14 @@ export async function executeSyncCycle({
         lastHealthAt: now,
         pendingCount: 0,
       });
-      return { ok: true, synced: 0, pendingCount: 0, backfillRequested };
+      return { ok: true, synced: 0, pendingCount: 0, backfillRequested, rebuildRequested, accountCheckRequested };
     }
 
     let totalAcked = 0;
     let interrupted = false;
     let batchBackfillRequested = false;
+    let batchRebuildRequested = false;
+    let batchAccountCheckRequested = false;
 
     while (true) {
       const currentTotal = await getPendingCount();
@@ -152,6 +156,12 @@ export async function executeSyncCycle({
       const result = await resp.json();
       if (result?.backfillRequested) {
         batchBackfillRequested = true;
+      }
+      if (result?.rebuildRequested) {
+        batchRebuildRequested = true;
+      }
+      if (result?.accountCheckRequested) {
+        batchAccountCheckRequested = true;
       }
       const confirmedIds = [
         ...(Array.isArray(result.ackIds) ? result.ackIds : []),
@@ -189,6 +199,8 @@ export async function executeSyncCycle({
       synced: totalAcked,
       pendingCount: remaining,
       backfillRequested: batchBackfillRequested,
+      rebuildRequested: batchRebuildRequested,
+      accountCheckRequested: batchAccountCheckRequested,
     };
   } catch (err) {
     const remaining = await getPendingCount().catch(() => initialPending);

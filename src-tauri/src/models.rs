@@ -270,3 +270,193 @@ pub struct CaptionBackfillResult {
     pub missing_rows: i64,
     pub unique_posts_count: i64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildScope {
+    pub include_follows: bool,
+    pub include_bookmarks: bool,
+    pub include_likes: bool,
+    pub include_live_extension: bool,
+    pub include_archive_import: bool,
+    pub source_account: String,
+}
+
+impl Default for RebuildScope {
+    fn default() -> Self {
+        Self {
+            include_follows: true,
+            include_bookmarks: true,
+            include_likes: true,
+            include_live_extension: true,
+            include_archive_import: true,
+            source_account: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildItem {
+    pub id: String,
+    pub run_id: String,
+    pub seq_order: i64,
+    pub action_type: String,
+    pub target_key: String,
+    pub target_handle: Option<String>,
+    pub post_id: Option<String>,
+    pub target_url: String,
+    pub source_origin: String,
+    pub source_event_at: Option<String>,
+    pub status: String,
+    pub attempt_count: i64,
+    pub duration_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub verified_at: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildCounts {
+    pub total_count: i64,
+    pub pending_count: i64,
+    pub attempting_count: i64,
+    pub completed_count: i64,
+    pub already_applied_count: i64,
+    pub unavailable_count: i64,
+    pub failed_count: i64,
+    pub skipped_count: i64,
+    pub follow_count: i64,
+    pub bookmark_count: i64,
+    pub like_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildRun {
+    pub id: String,
+    pub status: String,
+    pub destination_handle: String,
+    pub pacing_preset: String,
+    pub ignore_rate_limit_guardrails: bool,
+    pub scope: RebuildScope,
+    pub pause_reason: Option<String>,
+    pub pause_detail: Option<String>,
+    pub next_allowed_at: Option<String>,
+    pub avg_follow_ms: i64,
+    pub avg_post_ms: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildEta {
+    pub total_ms: i64,
+    pub active_ms: i64,
+    pub cooldown_ms: i64,
+    pub finish_at_iso: Option<String>,
+    pub avg_follow_ms: i64,
+    pub avg_post_ms: i64,
+    pub remaining_items: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildBudgetWindow {
+    pub used: i64,
+    pub cap: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildActionBudgets {
+    pub m15: RebuildBudgetWindow,
+    pub h1: RebuildBudgetWindow,
+    pub h24: RebuildBudgetWindow,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildBudgetUsage {
+    pub follow: RebuildActionBudgets,
+    pub bookmark: RebuildActionBudgets,
+    pub like: RebuildActionBudgets,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildPreview {
+    pub items: Vec<RebuildItem>,
+    pub counts: RebuildCounts,
+    pub cancelled_by_undo_count: i64,
+    pub deduplicated_count: i64,
+    pub available_source_accounts: Vec<String>,
+    pub eta: RebuildEta,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildAccountState {
+    pub handle: Option<String>,
+    pub checked_at: Option<String>,
+    pub extension_version: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildState {
+    pub run: Option<RebuildRun>,
+    pub counts: RebuildCounts,
+    pub items: Vec<RebuildItem>,
+    pub eta: RebuildEta,
+    pub budget: RebuildBudgetUsage,
+    pub account: RebuildAccountState,
+    pub rebuild_requested: bool,
+    pub account_check_requested: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildOptionsPatch {
+    pub ignore_rate_limit_guardrails: Option<bool>,
+    pub pacing_preset: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildCheckpointPayload {
+    pub run_id: String,
+    pub item_id: Option<String>,
+    pub item_status: Option<String>,
+    pub attempt_increment: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub verified_at: Option<String>,
+    pub run_status: Option<String>,
+    pub pause_reason: Option<String>,
+    pub pause_detail: Option<String>,
+    pub next_allowed_at: Option<String>,
+    pub extension_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildNextResponse {
+    pub run: Option<RebuildRun>,
+    pub item: Option<RebuildItem>,
+    pub verified_timestamps: RebuildVerifiedTimestamps,
+    pub account_check_requested: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildVerifiedTimestamps {
+    pub follow: Vec<i64>,
+    pub bookmark: Vec<i64>,
+    pub like: Vec<i64>,
+}
+

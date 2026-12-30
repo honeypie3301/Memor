@@ -4,7 +4,7 @@ import { getActivityDisplayText } from '../lib/activityStore';
 import { getPlatformLabel } from '../lib/platforms/registry';
 import type { ActivityEvent, ActivityStats } from '../types/activity';
 
-export type WorkspaceSection = 'dashboard' | 'activity' | 'import' | 'extension' | 'settings';
+export type WorkspaceSection = 'dashboard' | 'activity' | 'import' | 'rebuild' | 'extension' | 'settings';
 
 interface DashboardViewProps {
   stats: ActivityStats;

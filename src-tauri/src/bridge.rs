@@ -1,6 +1,7 @@
 use crate::db::Database;
 use crate::models::{
-    ActivityEvent, BridgeConfig, BridgeConfigPatch, CaptionBackfillStatus, XCaptionUpdate,
+    ActivityEvent, BridgeConfig, BridgeConfigPatch, CaptionBackfillStatus, RebuildAccountState,
+    RebuildCheckpointPayload, XCaptionUpdate,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,14 @@ struct CaptionStatusPayload {
     error: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RebuildAccountPayload {
+    handle: Option<String>,
+    extension_version: Option<String>,
+    error: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BatchSyncResponse {
@@ -66,6 +75,8 @@ struct BatchSyncResponse {
     rejected: usize,
     server_time: String,
     backfill_requested: bool,
+    rebuild_requested: bool,
+    account_check_requested: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -90,6 +101,9 @@ pub struct BridgeState {
     pub listening: Arc<AtomicBool>,
     pub backfill_requested: Arc<AtomicBool>,
     pub backfill_status: Mutex<CaptionBackfillStatus>,
+    pub rebuild_requested: Arc<AtomicBool>,
+    pub account_check_requested: Arc<AtomicBool>,
+    pub detected_account: Mutex<RebuildAccountState>,
     pub last_bind_error: Mutex<Option<String>>,
     runtime: Mutex<Option<ListenerHandle>>,
 }
@@ -132,9 +146,34 @@ impl BridgeState {
             listening: Arc::new(AtomicBool::new(false)),
             backfill_requested: Arc::new(AtomicBool::new(false)),
             backfill_status: Mutex::new(CaptionBackfillStatus::default()),
+            rebuild_requested: Arc::new(AtomicBool::new(false)),
+            account_check_requested: Arc::new(AtomicBool::new(false)),
+            detected_account: Mutex::new(RebuildAccountState::default()),
             last_bind_error: Mutex::new(None),
             runtime: Mutex::new(None),
         })
+    }
+
+    pub fn get_detected_account(&self) -> RebuildAccountState {
+        self.detected_account
+            .lock()
+            .map(|a| a.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_detected_account(&self, handle: Option<String>, version: Option<String>, error: Option<String>) {
+        let now = chrono::Utc::now().to_rfc3339();
+        if let Ok(mut acc) = self.detected_account.lock() {
+            acc.handle = handle
+                .map(|h| h.trim().trim_start_matches('@').to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            acc.checked_at = Some(now);
+            if let Some(v) = version.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                acc.extension_version = Some(v.chars().take(32).collect());
+            }
+            acc.error = error;
+        }
+        self.account_check_requested.store(false, Ordering::SeqCst);
     }
 
     pub fn get_backfill_status(&self) -> CaptionBackfillStatus {
@@ -429,7 +468,9 @@ fn run_bridge_loop(
                     "schemaVersion": 1,
                     "lastSyncAt": last_sync,
                     "pendingCount": pending,
-                    "backfillRequested": bridge.backfill_requested.load(Ordering::SeqCst)
+                    "backfillRequested": bridge.backfill_requested.load(Ordering::SeqCst),
+                    "rebuildRequested": bridge.rebuild_requested.load(Ordering::SeqCst),
+                    "accountCheckRequested": bridge.account_check_requested.load(Ordering::SeqCst)
                 })
                 .to_string();
                 json_response(200, &body)
@@ -583,6 +624,12 @@ fn run_bridge_loop(
                                         backfill_requested: bridge
                                             .backfill_requested
                                             .load(Ordering::SeqCst),
+                                        rebuild_requested: bridge
+                                            .rebuild_requested
+                                            .load(Ordering::SeqCst),
+                                        account_check_requested: bridge
+                                            .account_check_requested
+                                            .load(Ordering::SeqCst),
                                     };
                                     json_response(
                                         200,
@@ -647,10 +694,87 @@ fn run_bridge_loop(
                 let _ = app.emit("activities_updated", true);
                 let out = serde_json::json!({
                     "ok": true,
-                    "backfillRequested": bridge.backfill_requested.load(Ordering::SeqCst)
+                    "backfillRequested": bridge.backfill_requested.load(Ordering::SeqCst),
+                    "rebuildRequested": bridge.rebuild_requested.load(Ordering::SeqCst),
+                    "accountCheckRequested": bridge.account_check_requested.load(Ordering::SeqCst)
                 })
                 .to_string();
                 json_response(200, &out)
+            }
+            (Method::Get, "/api/v1/rebuild/next") => {
+                let ext_ver = parse_query_string(query, "v");
+                bridge.record_extension_heartbeat(ext_ver.as_deref());
+                let acct_check = bridge.account_check_requested.load(Ordering::SeqCst);
+                match db.get_next_rebuild_item(acct_check) {
+                    Ok(resp_body) => {
+                        let still_active = resp_body
+                            .run
+                            .as_ref()
+                            .is_some_and(|r| r.status == "running" || r.status == "cooling_down");
+                        bridge.rebuild_requested.store(still_active, Ordering::SeqCst);
+                        json_response(
+                            200,
+                            &serde_json::to_string(&resp_body).unwrap_or_default(),
+                        )
+                    }
+                    Err(e) => json_response(500, &serde_json::json!({ "error": e }).to_string()),
+                }
+            }
+            (Method::Post, "/api/v1/rebuild/account") => {
+                let mut body = String::new();
+                let _ = request.as_reader().take(16 * 1024).read_to_string(&mut body);
+                match serde_json::from_str::<RebuildAccountPayload>(&body) {
+                    Ok(payload) => {
+                        bridge.record_extension_heartbeat(payload.extension_version.as_deref());
+                        bridge.set_detected_account(
+                            payload.handle,
+                            payload.extension_version,
+                            payload.error,
+                        );
+                        let _ = app.emit("activities_updated", true);
+                        json_response(200, "{\"ok\":true}")
+                    }
+                    Err(e) => json_response(
+                        400,
+                        &serde_json::json!({ "error": format!("Invalid account payload: {e}") })
+                            .to_string(),
+                    ),
+                }
+            }
+            (Method::Post, "/api/v1/rebuild/checkpoint") => {
+                let mut body = String::new();
+                let _ = request.as_reader().take(64 * 1024).read_to_string(&mut body);
+                match serde_json::from_str::<RebuildCheckpointPayload>(&body) {
+                    Ok(payload) => {
+                        bridge.record_extension_heartbeat(payload.extension_version.as_deref());
+                        match db.apply_rebuild_checkpoint(&payload) {
+                            Ok(mut st) => {
+                                let still_active = st
+                                    .run
+                                    .as_ref()
+                                    .is_some_and(|r| r.status == "running" || r.status == "cooling_down");
+                                bridge.rebuild_requested.store(still_active, Ordering::SeqCst);
+                                st.rebuild_requested = still_active;
+                                st.account = bridge.get_detected_account();
+                                st.account_check_requested =
+                                    bridge.account_check_requested.load(Ordering::SeqCst);
+                                let _ = app.emit("activities_updated", true);
+                                json_response(
+                                    200,
+                                    &serde_json::to_string(&st).unwrap_or_default(),
+                                )
+                            }
+                            Err(e) => {
+                                json_response(500, &serde_json::json!({ "error": e }).to_string())
+                            }
+                        }
+                    }
+                    Err(e) => json_response(
+                        400,
+                        &serde_json::json!({ "error": format!("Invalid checkpoint payload: {e}") })
+                            .to_string(),
+                    ),
+                }
             }
             _ => json_response(404, "{\"error\":\"Not found\"}"),
         };

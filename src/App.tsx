@@ -6,6 +6,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Puzzle,
+  RotateCcw,
   Settings,
   Upload,
 } from 'lucide-react';
@@ -15,6 +16,7 @@ import { DashboardView, WorkspaceSection } from './components/DashboardView';
 import { ExtensionView } from './components/ExtensionView';
 import { ImportView } from './components/ImportView';
 import { LandingPage } from './components/LandingPage';
+import { RebuildView } from './components/RebuildView';
 import { SettingsView } from './components/SettingsView';
 import {
   desktopBridge,
@@ -177,6 +179,7 @@ const NAV_ITEMS: Array<{ id: WorkspaceSection; label: string; icon: typeof Layou
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'activity', label: 'Activity', icon: Activity },
   { id: 'import', label: 'Import', icon: Upload },
+  { id: 'rebuild', label: 'Account Rebuild', icon: RotateCcw },
   { id: 'extension', label: 'Extension', icon: Puzzle },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
@@ -467,7 +470,7 @@ export default function App() {
               compactSidebar ? 'md:w-[52px]' : 'md:w-[240px]'
             } shrink-0 border-b md:border-b-0 md:border-r border-neutral-800 bg-black flex flex-col justify-between transition-[width] duration-150`}
           >
-            <div className="grid grid-cols-3 sm:grid-cols-5 md:flex md:flex-col divide-y-0 md:divide-y md:divide-neutral-900">
+            <div className="grid grid-cols-3 sm:grid-cols-6 md:flex md:flex-col divide-y-0 md:divide-y md:divide-neutral-900">
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const active = section === item.id;
@@ -590,6 +593,9 @@ export default function App() {
                       await Promise.all([refreshAll(), refreshActivities(filter)]);
                     }}
                   />
+                )}
+                {section === 'rebuild' && (
+                  <RebuildView onRefreshParent={refreshAll} />
                 )}
                 {section === 'extension' && (
                   <ExtensionView

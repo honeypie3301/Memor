@@ -1128,6 +1128,7 @@
     );
   }
 
+  let observerSuppressedUntil = 0;
   const pendingTransitions = new WeakMap();
   const pendingCommentBoxes = new WeakSet();
   const recentCommentSignatures = new Map();
@@ -1472,6 +1473,7 @@
   }
 
   function handlePreAction(event) {
+    if (Date.now() < observerSuppressedUntil) return;
     const adapter = resolvePlatformObserver();
     if (adapter.id === 'youtube' && tryWatchYouTubeCommentSubmit(event.target, false)) {
       return;
@@ -1602,6 +1604,285 @@
     document.addEventListener('visibilitychange', onVisibilityChange);
   }
 
+  function normalizeRebuildHandle(raw) {
+    return String(raw || '').trim().replace(/^@+/, '').toLowerCase();
+  }
+
+  function readRebuildSignals(el) {
+    if (!el || typeof el.getAttribute !== 'function') return null;
+    return {
+      dataTestId: el.getAttribute('data-testid') || '',
+      ariaLabel: el.getAttribute('aria-label') || '',
+      ariaPressed: el.getAttribute('aria-pressed') || '',
+      textContent: el.textContent || '',
+    };
+  }
+
+  function getLowerPageText(scope) {
+    const el = scope || document.body || document.documentElement;
+    if (!el) return '';
+    return String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  function detectXSafetyIssue() {
+    const path = String(window.location?.pathname || '').toLowerCase();
+    if (path.startsWith('/i/flow/login') || path === '/login' || path.startsWith('/login/')) {
+      return 'logged_out';
+    }
+    if (
+      typeof document.querySelector === 'function' &&
+      document.querySelector('iframe[src*="arkose"], iframe[src*="captcha"], [data-testid="ArkoseEnforcement"]')
+    ) {
+      return 'verification_required';
+    }
+
+    const bodyText = getLowerPageText(document.body);
+    if (!bodyText) return null;
+
+    if (
+      bodyText.includes('rate limit exceeded') ||
+      bodyText.includes('too many requests') ||
+      bodyText.includes('you have reached your daily limit') ||
+      bodyText.includes('wait a few minutes before you try again')
+    ) {
+      return 'rate_limit';
+    }
+    if (
+      bodyText.includes('this request looks like it might be automated') ||
+      bodyText.includes('automated behavior') ||
+      bodyText.includes('protect our users from spam')
+    ) {
+      return 'automated_warning';
+    }
+    if (
+      bodyText.includes('caution: your account has been temporarily locked') ||
+      bodyText.includes('your account has been locked') ||
+      (path.startsWith('/account/') && bodyText.includes('your account is suspended'))
+    ) {
+      return 'account_locked';
+    }
+    if (
+      bodyText.includes('verify your phone') ||
+      bodyText.includes('confirm your email') ||
+      bodyText.includes('unusual login activity') ||
+      bodyText.includes('authenticate your account') ||
+      bodyText.includes('verify you are human') ||
+      bodyText.includes('are you a robot')
+    ) {
+      return 'verification_required';
+    }
+    if (bodyText.includes('you are unable to follow more people at this time')) {
+      return 'ratio_limit';
+    }
+    const { accountUsername } = readXLoggedInAccount();
+    if (
+      !accountUsername &&
+      bodyText.includes('sign in to x') &&
+      bodyText.includes('create account') &&
+      typeof document.querySelector === 'function' &&
+      document.querySelector('a[href*="/login"], [data-testid="loginButton"]')
+    ) {
+      return 'logged_out';
+    }
+    return null;
+  }
+
+  function detectXUnavailableTarget(actionType) {
+    const primary =
+      (typeof document.querySelector === 'function' &&
+        document.querySelector('[data-testid="primaryColumn"], main')) ||
+      document.body;
+    const text = getLowerPageText(primary);
+    if (!text) return null;
+
+    if (
+      text.includes("hmm...this page doesn't exist") ||
+      text.includes('hmm...this page doesn’t exist') ||
+      text.includes("this page doesn't exist") ||
+      text.includes('this page doesn’t exist')
+    ) {
+      return 'Page does not exist.';
+    }
+    if (actionType === 'follow') {
+      if (text.includes("this account doesn't exist") || text.includes('this account doesn’t exist')) {
+        return 'Account does not exist.';
+      }
+      if (text.includes('account suspended')) {
+        return 'Account is suspended.';
+      }
+      return null;
+    }
+    if (text.includes('this post was deleted')) return 'Post was deleted.';
+    if (text.includes('this post is unavailable')) return 'Post is unavailable.';
+    if (text.includes('this post is from a suspended account')) return 'Post author account is suspended.';
+    if (text.includes("you're unable to view this post") || text.includes('you’re unable to view this post')) {
+      return 'Unable to view this post.';
+    }
+    if (text.includes('these posts are protected')) return 'Author posts are protected.';
+    return null;
+  }
+
+  function isInsideRecommendationChrome(el) {
+    if (!el || typeof el.closest !== 'function') return false;
+    return Boolean(
+      el.closest(
+        '[data-testid="UserCell"], aside, [data-testid="sidebarColumn"], [aria-label*="Who to follow"]'
+      )
+    );
+  }
+
+  function findXRebuildControl(actionType, postId) {
+    const primary =
+      (typeof document.querySelector === 'function' &&
+        document.querySelector('[data-testid="primaryColumn"], main')) ||
+      document;
+
+    if (actionType === 'follow') {
+      const selector =
+        '[data-testid$="-follow"], [data-testid$="-unfollow"], [data-testid="follow"], [data-testid="unfollow"]';
+      const nodes =
+        typeof primary.querySelectorAll === 'function' ? primary.querySelectorAll(selector) : [];
+      for (const el of nodes) {
+        if (isInsideRecommendationChrome(el)) continue;
+        const signals = readRebuildSignals(el);
+        const state = signals ? classifyXControlState(signals) : null;
+        if (state && state.category === 'follow') {
+          return { el, applied: Boolean(state.active), signal: state.signal };
+        }
+      }
+      return null;
+    }
+
+    const wantedId = String(postId || '').trim();
+    const articles =
+      typeof primary.querySelectorAll === 'function'
+        ? Array.from(primary.querySelectorAll('article[data-testid="tweet"], article, [role="article"]'))
+        : [];
+    let targetArticle = null;
+    if (wantedId) {
+      for (const art of articles) {
+        if (typeof art.querySelector === 'function' && art.querySelector(`a[href*="/status/${wantedId}"]`)) {
+          targetArticle = art;
+          break;
+        }
+        const meta = extractXPostMetadataFromArticle(art, wantedId);
+        if (meta?.postId === wantedId) {
+          targetArticle = art;
+          break;
+        }
+      }
+    }
+    if (!targetArticle && articles.length > 0) {
+      const urlInfo = parseXStatusUrl(window.location?.pathname || '');
+      if (!wantedId || urlInfo.postId === wantedId) {
+        targetArticle = articles[0];
+      }
+    }
+    if (!targetArticle || typeof targetArticle.querySelectorAll !== 'function') {
+      return null;
+    }
+
+    const selector =
+      actionType === 'bookmark'
+        ? '[data-testid="bookmark"], [data-testid="removeBookmark"]'
+        : '[data-testid="like"], [data-testid="unlike"]';
+    const buttons = targetArticle.querySelectorAll(selector);
+    for (const el of buttons) {
+      const signals = readRebuildSignals(el);
+      const state = signals ? classifyXControlState(signals) : null;
+      if (state && state.category === actionType) {
+        return { el, applied: Boolean(state.active), signal: state.signal };
+      }
+    }
+    return null;
+  }
+
+  function readXAccountForRebuild() {
+    if (resolvePlatformObserver().id !== 'x') {
+      return { handle: null, displayName: null, safetyIssue: null };
+    }
+    const safetyIssue = detectXSafetyIssue();
+    const { accountUsername, accountDisplayName } = readXLoggedInAccount();
+    return {
+      handle: accountUsername || null,
+      displayName: accountDisplayName || null,
+      safetyIssue,
+    };
+  }
+
+  async function handleRebuildInspectAndApply(msg) {
+    if (resolvePlatformObserver().id !== 'x') {
+      return { accountHandle: null, outcome: 'failed', detail: 'Active tab is not X.' };
+    }
+
+    const initialSafety = detectXSafetyIssue();
+    const { accountUsername } = readXLoggedInAccount();
+    const accountHandle = accountUsername || null;
+    if (initialSafety) {
+      return { accountHandle, outcome: 'failed', safetyIssue: initialSafety, detail: '' };
+    }
+    if (!accountHandle) {
+      return { accountHandle: null, outcome: 'failed', safetyIssue: 'logged_out', detail: '' };
+    }
+    if (
+      msg.expectedAccount &&
+      normalizeRebuildHandle(accountHandle) !== normalizeRebuildHandle(msg.expectedAccount)
+    ) {
+      return {
+        accountHandle,
+        outcome: 'failed',
+        safetyIssue: 'account_mismatch',
+        detail: `Expected @${normalizeRebuildHandle(msg.expectedAccount)}, found @${normalizeRebuildHandle(accountHandle)}.`,
+      };
+    }
+
+    const actionType = msg.actionType;
+    const postId = msg.postId || null;
+    let control = findXRebuildControl(actionType, postId);
+    if (!control) {
+      const unavailableReason = detectXUnavailableTarget(actionType);
+      if (unavailableReason) {
+        return { accountHandle, outcome: 'unavailable', detail: unavailableReason };
+      }
+      return {
+        accountHandle,
+        outcome: 'failed',
+        detail: `Could not locate ${actionType} control on page.`,
+      };
+    }
+
+    if (control.applied) {
+      return { accountHandle, outcome: 'already_applied' };
+    }
+    if (msg.verifyOnly) {
+      return { accountHandle, outcome: 'not_applied' };
+    }
+
+    observerSuppressedUntil = Date.now() + 5000;
+    if (typeof control.el.click === 'function') {
+      control.el.click();
+    }
+
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => window.setTimeout(resolve, 250));
+      const postSafety = detectXSafetyIssue();
+      if (postSafety) {
+        return { accountHandle, outcome: 'failed', safetyIssue: postSafety, detail: '' };
+      }
+      control = findXRebuildControl(actionType, postId);
+      if (control?.applied) {
+        return { accountHandle, outcome: 'completed' };
+      }
+    }
+
+    return {
+      accountHandle,
+      outcome: 'failed',
+      detail: `${actionType} button state did not update within 4s.`,
+    };
+  }
+
   const onRuntimeMessage = (message, _sender, sendResponse) => {
     if (message?.type === 'XAL_SCAN_LIKES') {
       const res = scanVisibleLikedPosts();
@@ -1615,6 +1896,22 @@
     if (message?.type === 'XAL_EXTRACT_CAPTION_FOR_POST') {
       sendResponse(extractXCaptionForPost(message.postId));
       return false;
+    }
+    if (message?.type === 'XAL_REBUILD_READ_ACCOUNT') {
+      sendResponse(readXAccountForRebuild());
+      return false;
+    }
+    if (message?.type === 'XAL_REBUILD_INSPECT_AND_APPLY') {
+      handleRebuildInspectAndApply(message)
+        .then(sendResponse)
+        .catch((err) =>
+          sendResponse({
+            accountHandle: null,
+            outcome: 'failed',
+            detail: err instanceof Error ? err.message : 'Rebuild observer error',
+          })
+        );
+      return true;
     }
     if (message?.type === 'XAL_PING') {
       sendResponse({ ok: true, version: OBSERVER_VERSION, url: window.location.href });

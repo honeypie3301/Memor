@@ -13,10 +13,11 @@ import {
   stripTranslationChrome,
 } from '../content/observerLogic.js';
 import { executeSyncCycle } from './syncLogic.js';
+import { createRebuildCoordinator } from './rebuildCoordinator.js';
 
 const SYNC_ALARM_NAME = 'xal_periodic_sync';
 const DEFAULT_PORT = 47832;
-const BACKFILL_TEMP_TAB_LIMIT = 15;
+const BACKFILL_CHUNK_SIZE = 15;
 const SUPPORTED_TAB_URLS = [
   'https://x.com/*',
   'https://twitter.com/*',
@@ -30,7 +31,7 @@ let resyncRequested = false;
 let backfillInFlight = false;
 
 function getExtensionVersion() {
-  return chrome.runtime.getManifest?.()?.version || '1.0.3';
+  return chrome.runtime.getManifest?.()?.version || '1.0.5';
 }
 
 async function readStagedDefaults() {
@@ -66,6 +67,7 @@ async function getBridgeConfig() {
     lastError: null,
     selectorDiagnostics: null,
     lastBackfillStatus: null,
+    rebuildCheckpoint: null,
   });
   if (!data.bridgeSecret) {
     const defaults = await readStagedDefaults();
@@ -143,8 +145,13 @@ export async function runSyncCycle() {
     return lastResult;
   } finally {
     syncInFlight = false;
-    if (lastResult?.ok && lastResult?.backfillRequested && !backfillInFlight) {
+    if (lastResult?.ok && lastResult?.accountCheckRequested) {
+      triggerAccountCheckInBackground();
+    }
+    if (lastResult?.ok && lastResult?.backfillRequested && !backfillInFlight && !rebuildCoordinator.isRunning()) {
       triggerBackfillInBackground();
+    } else if (lastResult?.ok && lastResult?.rebuildRequested && !backfillInFlight && !rebuildCoordinator.isRunning()) {
+      triggerRebuildInBackground();
     }
   }
 }
@@ -182,6 +189,66 @@ async function bridgeFetch(config, path, init = {}) {
     }
   }
   return resp;
+}
+
+async function ensureObserverInjected(tabId) {
+  if (!chrome.scripting?.executeScript) return;
+  await chrome.scripting
+    .executeScript({
+      target: { tabId },
+      files: ['content/xObserver.js'],
+    })
+    .catch(() => {});
+}
+
+const rebuildCoordinator = createRebuildCoordinator({
+  getStorage: (defaults) => chrome.storage.local.get(defaults),
+  setStorage: (values) => chrome.storage.local.set(values),
+  fetchNext: async () => {
+    const cfg = await getBridgeConfig();
+    if (!cfg?.bridgeSecret) return null;
+    const v = encodeURIComponent(getExtensionVersion());
+    const resp = await bridgeFetch(cfg, `/api/v1/rebuild/next?v=${v}`, { method: 'GET' });
+    if (!resp.ok) throw new Error(`Desktop bridge returned HTTP ${resp.status}`);
+    return resp.json();
+  },
+  postCheckpoint: async (payload) => {
+    const cfg = await getBridgeConfig();
+    if (!cfg?.bridgeSecret) return null;
+    const resp = await bridgeFetch(cfg, '/api/v1/rebuild/checkpoint', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) throw new Error(`Desktop bridge returned HTTP ${resp.status}`);
+    return resp.json().catch(() => null);
+  },
+  postAccount: async (payload) => {
+    const cfg = await getBridgeConfig();
+    if (!cfg?.bridgeSecret) return null;
+    const resp = await bridgeFetch(cfg, '/api/v1/rebuild/account', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) throw new Error(`Desktop bridge returned HTTP ${resp.status}`);
+    return resp.json().catch(() => null);
+  },
+  tabsApi: chrome.tabs,
+  waitFn: wait,
+  getExtensionVersion,
+  waitForTabComplete,
+  sendTabMessage: (tabId, msg) =>
+    chrome.tabs?.sendMessage ? chrome.tabs.sendMessage(tabId, msg).catch(() => null) : Promise.resolve(null),
+  ensureObserverInjected,
+});
+
+function triggerAccountCheckInBackground() {
+  rebuildCoordinator.checkAccountAndReport().catch(() => {});
+}
+
+function triggerRebuildInBackground() {
+  rebuildCoordinator.runRebuildCycle().catch(() => {});
 }
 
 async function waitForTabComplete(tabId, timeoutMs = 15000) {
@@ -302,7 +369,18 @@ async function postCaptionUpdates(config, updates, clearRequest = false) {
   return resp.json();
 }
 
-export async function runMissingXCaptionBackfill() {
+async function loadBackfillSession() {
+  const data = await chrome.storage.local.get({ backfillSession: null }).catch(() => ({ backfillSession: null }));
+  return data?.backfillSession && data.backfillSession.active ? data.backfillSession : null;
+}
+
+async function saveBackfillSession(session) {
+  await chrome.storage.local.set({ backfillSession: session }).catch(() => {});
+}
+
+export async function runMissingXCaptionBackfill(options = {}) {
+  const resetSession = Boolean(options?.resetSession);
+  const fromDesktopTrigger = options?.fromDesktopTrigger !== false;
   if (backfillInFlight) {
     return { ok: false, error: 'Caption update is already running.' };
   }
@@ -313,6 +391,22 @@ export async function runMissingXCaptionBackfill() {
   let resolvedPosts = 0;
   let updatedRows = 0;
   let skippedPosts = 0;
+  let lastMissingRows = 0;
+  let attemptedSet = new Set();
+
+  const targetKey = (t) => (t.postId ? `id:${t.postId}` : `url:${String(t.postUrl || '').toLowerCase()}`);
+
+  const persistProgress = async () => {
+    await saveBackfillSession({
+      active: true,
+      attemptedKeys: Array.from(attemptedSet),
+      totalPosts,
+      checkedPosts,
+      resolvedPosts,
+      updatedRows,
+      skippedPosts,
+    });
+  };
 
   try {
     config = await getBridgeConfig();
@@ -322,179 +416,226 @@ export async function runMissingXCaptionBackfill() {
       return { ok: false, error };
     }
 
+    const existingSession = resetSession ? null : await loadBackfillSession();
+    if (existingSession) {
+      attemptedSet = new Set(Array.isArray(existingSession.attemptedKeys) ? existingSession.attemptedKeys : []);
+      totalPosts = Number(existingSession.totalPosts || 0);
+      checkedPosts = Number(existingSession.checkedPosts || 0);
+      resolvedPosts = Number(existingSession.resolvedPosts || 0);
+      updatedRows = Number(existingSession.updatedRows || 0);
+      skippedPosts = Number(existingSession.skippedPosts || 0);
+    }
+
     await reportBackfillStatus(config, {
       state: 'running',
-      message: 'Fetching missing X caption targets from Memor...',
-      checkedPosts: 0,
-      totalPosts: 0,
-      resolvedPosts: 0,
-      updatedRows: 0,
-      skippedPosts: 0,
+      message: existingSession
+        ? `Resuming X caption update (${checkedPosts}/${totalPosts || '?'} checked)...`
+        : 'Fetching missing X caption targets from Memor...',
+      checkedPosts,
+      totalPosts,
+      resolvedPosts,
+      updatedRows,
+      skippedPosts,
       error: null,
     });
 
     const versionParam = encodeURIComponent(getExtensionVersion());
-    const listResp = await bridgeFetch(config, `/api/v1/captions/missing?limit=50&v=${versionParam}`, {
-      method: 'GET',
-    });
-    if (!listResp.ok) {
-      const error = `Desktop bridge returned HTTP ${listResp.status}`;
-      await reportBackfillStatus(config, { state: 'error', message: error, error });
-      return { ok: false, error };
-    }
-    const summary = await listResp.json();
-    const targets = Array.isArray(summary?.uniquePosts) ? summary.uniquePosts : [];
-    totalPosts = targets.length;
-    if (targets.length === 0) {
-      await postCaptionUpdates(config, [], true).catch(() => {});
-      await reportBackfillStatus(config, {
-        state: 'completed',
-        message: 'No missing X captions found.',
-        checkedPosts: 0,
-        totalPosts: 0,
-        resolvedPosts: 0,
-        updatedRows: 0,
-        skippedPosts: 0,
-        error: null,
+    let phase1Done = Boolean(existingSession);
+    let finalRemainingPosts = 0;
+
+    while (true) {
+      const listResp = await bridgeFetch(config, `/api/v1/captions/missing?limit=200&v=${versionParam}`, {
+        method: 'GET',
       });
-      return {
-        ok: true,
-        missingRows: 0,
-        resolvedPosts: 0,
-        updatedRows: 0,
-        remainingPosts: 0,
-        skippedPosts: 0,
-      };
-    }
+      if (!listResp.ok) {
+        const error = `Desktop bridge returned HTTP ${listResp.status}`;
+        await reportBackfillStatus(config, {
+          state: 'error',
+          message: error,
+          checkedPosts,
+          totalPosts,
+          resolvedPosts,
+          updatedRows,
+          skippedPosts,
+          error,
+        });
+        return { ok: false, error };
+      }
 
-    const resolvedKeys = new Set();
-    const targetKey = (t) => (t.postId ? `id:${t.postId}` : `url:${String(t.postUrl || '').toLowerCase()}`);
-    const idsToCheck = targets.map((t) => t.postId).filter(Boolean);
+      const summary = await listResp.json();
+      if (fromDesktopTrigger && summary?.backfillRequested === false) {
+        await saveBackfillSession(null);
+        await reportBackfillStatus(config, {
+          state: 'idle',
+          message: 'Caption update cancelled.',
+          checkedPosts,
+          totalPosts,
+          resolvedPosts,
+          updatedRows,
+          skippedPosts,
+          error: null,
+        });
+        return {
+          ok: true,
+          cancelled: true,
+          missingRows: Number(summary?.missingRows || 0),
+          resolvedPosts,
+          updatedRows,
+          remainingPosts: Number(summary?.uniquePostsCount || 0),
+          skippedPosts,
+        };
+      }
 
-    await reportBackfillStatus(config, {
-      state: 'running',
-      message: 'Checking open X tabs...',
-      checkedPosts: 0,
-      totalPosts,
-      resolvedPosts: 0,
-      updatedRows: 0,
-      skippedPosts: 0,
-      error: null,
-    });
+      const targets = Array.isArray(summary?.uniquePosts) ? summary.uniquePosts : [];
+      lastMissingRows = Number(summary?.missingRows || 0);
+      finalRemainingPosts = Number(summary?.uniquePostsCount ?? targets.length);
 
-    // Phase 1: check already-open X tabs first (zero extra tab loads)
-    if (idsToCheck.length > 0 && chrome.tabs?.query && chrome.tabs?.sendMessage) {
-      const openTabs = await chrome.tabs.query({ url: X_TAB_URLS }).catch(() => []);
-      const openUpdates = [];
-      for (const tab of openTabs) {
-        if (typeof tab.id !== 'number') continue;
-        if (chrome.scripting?.executeScript) {
-          await chrome.scripting
-            .executeScript({
-              target: { tabId: tab.id },
-              files: ['content/xObserver.js'],
-            })
-            .catch(() => {});
+      const unattempted = targets.filter((t) => !attemptedSet.has(targetKey(t)));
+      totalPosts = Math.max(totalPosts, attemptedSet.size + unattempted.length);
+
+      if (unattempted.length === 0) {
+        await saveBackfillSession(null);
+        const finalRes = await postCaptionUpdates(config, [], true).catch(() => null);
+        const remainingPosts = Number(finalRes?.uniquePostsCount ?? finalRemainingPosts);
+        const completionMsg =
+          remainingPosts === 0
+            ? resolvedPosts === 0 && checkedPosts === 0
+              ? 'No missing X captions found.'
+              : `Updated ${updatedRows} row(s) across ${resolvedPosts} post(s). All missing X captions resolved.`
+            : `Checked ${checkedPosts} post(s) — updated ${updatedRows} row(s) across ${resolvedPosts} post(s) (${skippedPosts} skipped). ${remainingPosts} post(s) could not be resolved (deleted, protected, or no caption text).`;
+
+        await reportBackfillStatus(config, {
+          state: 'completed',
+          message: completionMsg,
+          checkedPosts,
+          totalPosts,
+          resolvedPosts,
+          updatedRows,
+          skippedPosts,
+          error: null,
+        });
+
+        return {
+          ok: true,
+          missingRows: lastMissingRows,
+          resolvedPosts,
+          updatedRows,
+          remainingPosts,
+          skippedPosts,
+        };
+      }
+
+      // Phase 1: check already-open X tabs first once per session (zero extra tab loads)
+      if (!phase1Done) {
+        phase1Done = true;
+        const idsToCheck = unattempted.map((t) => t.postId).filter(Boolean);
+        await reportBackfillStatus(config, {
+          state: 'running',
+          message: 'Checking open X tabs...',
+          checkedPosts,
+          totalPosts,
+          resolvedPosts,
+          updatedRows,
+          skippedPosts,
+          error: null,
+        });
+
+        if (idsToCheck.length > 0 && chrome.tabs?.query && chrome.tabs?.sendMessage) {
+          const openTabs = await chrome.tabs.query({ url: X_TAB_URLS }).catch(() => []);
+          const openUpdates = [];
+          const seenOpenKeys = new Set();
+          for (const tab of openTabs) {
+            if (typeof tab.id !== 'number') continue;
+            if (chrome.scripting?.executeScript) {
+              await chrome.scripting
+                .executeScript({
+                  target: { tabId: tab.id },
+                  files: ['content/xObserver.js'],
+                })
+                .catch(() => {});
+            }
+            const scan = await chrome.tabs
+              .sendMessage(tab.id, { type: 'XAL_EXTRACT_CAPTIONS_FOR_IDS', postIds: idsToCheck })
+              .catch(() => null);
+            for (const item of Array.isArray(scan?.found) ? scan.found : []) {
+              const key = targetKey(item);
+              const cleaned = stripTranslationChrome(item?.postText || '');
+              if (!cleaned || isMissingOrPlaceholderXCaption(cleaned) || seenOpenKeys.has(key) || attemptedSet.has(key)) {
+                continue;
+              }
+              seenOpenKeys.add(key);
+              attemptedSet.add(key);
+              openUpdates.push({
+                postId: item.postId || null,
+                postUrl: item.postUrl || null,
+                postText: cleaned,
+              });
+            }
+          }
+          if (openUpdates.length > 0) {
+            const res = await postCaptionUpdates(config, openUpdates, false);
+            updatedRows += Number(res?.updatedRows || 0);
+            resolvedPosts += openUpdates.length;
+            skippedPosts += Number(res?.skippedPosts || 0);
+            checkedPosts += openUpdates.length;
+            await persistProgress();
+          }
         }
-        const scan = await chrome.tabs
-          .sendMessage(tab.id, { type: 'XAL_EXTRACT_CAPTIONS_FOR_IDS', postIds: idsToCheck })
-          .catch(() => null);
-        for (const item of Array.isArray(scan?.found) ? scan.found : []) {
-          const key = targetKey(item);
-          const cleaned = stripTranslationChrome(item?.postText || '');
-          if (!cleaned || isMissingOrPlaceholderXCaption(cleaned) || resolvedKeys.has(key)) continue;
-          resolvedKeys.add(key);
-          openUpdates.push({
-            postId: item.postId || null,
-            postUrl: item.postUrl || null,
-            postText: cleaned,
-          });
+
+        await reportBackfillStatus(config, {
+          state: 'running',
+          message:
+            resolvedPosts > 0
+              ? `Found ${resolvedPosts} caption(s) in open X tabs. Opening background tabs for remaining posts...`
+              : 'No matching captions in open X tabs. Opening background tabs...',
+          checkedPosts,
+          totalPosts,
+          resolvedPosts,
+          updatedRows,
+          skippedPosts,
+          error: null,
+        });
+      }
+
+      // Phase 2: process remaining unattempted posts sequentially in chunks, continuing automatically until done
+      const chunk = unattempted.filter((t) => !attemptedSet.has(targetKey(t))).slice(0, BACKFILL_CHUNK_SIZE);
+      if (chunk.length === 0) {
+        continue;
+      }
+
+      for (const target of chunk) {
+        const key = targetKey(target);
+        const found = await extractCaptionFromTempTab(target);
+        attemptedSet.add(key);
+        checkedPosts += 1;
+        if (found) {
+          const res = await postCaptionUpdates(config, [found], false);
+          updatedRows += Number(res?.updatedRows || 0);
+          resolvedPosts += 1;
+          skippedPosts += Number(res?.skippedPosts || 0);
+        } else {
+          skippedPosts += 1;
         }
-      }
-      if (openUpdates.length > 0) {
-        const res = await postCaptionUpdates(config, openUpdates, false);
-        updatedRows += Number(res?.updatedRows || 0);
-        resolvedPosts += openUpdates.length;
-        skippedPosts += Number(res?.skippedPosts || 0);
-        checkedPosts += openUpdates.length;
+        await persistProgress();
+        await reportBackfillStatus(config, {
+          state: 'running',
+          message: `Checked ${checkedPosts}/${totalPosts} post(s) — updated ${updatedRows} row(s), skipped ${skippedPosts}.`,
+          checkedPosts,
+          totalPosts,
+          resolvedPosts,
+          updatedRows,
+          skippedPosts,
+          error: null,
+        });
+        await wait(250);
       }
     }
-
-    await reportBackfillStatus(config, {
-      state: 'running',
-      message:
-        resolvedPosts > 0
-          ? `Found ${resolvedPosts} caption(s) in open X tabs. Checking remaining posts...`
-          : 'No matching captions in open X tabs. Opening background tabs...',
-      checkedPosts,
-      totalPosts,
-      resolvedPosts,
-      updatedRows,
-      skippedPosts,
-      error: null,
-    });
-
-    // Phase 2: resolve remaining unique posts in background tabs (capped per run)
-    const remainingTargets = targets
-      .filter((t) => !resolvedKeys.has(targetKey(t)))
-      .slice(0, BACKFILL_TEMP_TAB_LIMIT);
-
-    for (const target of remainingTargets) {
-      const found = await extractCaptionFromTempTab(target);
-      checkedPosts += 1;
-      if (found) {
-        resolvedKeys.add(targetKey(target));
-        const res = await postCaptionUpdates(config, [found], false);
-        updatedRows += Number(res?.updatedRows || 0);
-        resolvedPosts += 1;
-        skippedPosts += Number(res?.skippedPosts || 0);
-      } else {
-        skippedPosts += 1;
-      }
-      await reportBackfillStatus(config, {
-        state: 'running',
-        message: `Checked ${checkedPosts}/${totalPosts} post(s) — updated ${updatedRows} row(s).`,
-        checkedPosts,
-        totalPosts,
-        resolvedPosts,
-        updatedRows,
-        skippedPosts,
-        error: null,
-      });
-      await wait(250);
-    }
-
-    const finalRes = await postCaptionUpdates(config, [], true).catch(() => null);
-    const remainingPosts = Number(finalRes?.uniquePostsCount ?? Math.max(0, targets.length - resolvedPosts));
-    const completionMsg =
-      remainingPosts > 0
-        ? `Updated ${updatedRows} row(s) across ${resolvedPosts} post(s) (${skippedPosts} skipped). ${remainingPosts} post(s) still missing — run again to continue.`
-        : `Updated ${updatedRows} row(s) across ${resolvedPosts} post(s). All missing X captions resolved.`;
-
-    await reportBackfillStatus(config, {
-      state: 'completed',
-      message: completionMsg,
-      checkedPosts,
-      totalPosts,
-      resolvedPosts,
-      updatedRows,
-      skippedPosts,
-      error: null,
-    });
-
-    return {
-      ok: true,
-      missingRows: Number(summary?.missingRows || 0),
-      resolvedPosts,
-      updatedRows,
-      remainingPosts,
-      skippedPosts,
-    };
   } catch (err) {
     const error = err instanceof Error ? err.message : 'Unable to update missing X captions.';
+    await persistProgress();
     await reportBackfillStatus(config, {
       state: 'error',
-      message: `Caption update stopped: ${error}`,
+      message: `Caption update paused: ${error}`,
       checkedPosts,
       totalPosts,
       resolvedPosts,
@@ -575,6 +716,12 @@ if (chrome.tabs?.onUpdated) {
   });
 }
 
+if (chrome.tabs?.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    rebuildCoordinator.handleDedicatedTabRemoved(tabId).catch(() => {});
+  });
+}
+
 async function handleDiagnosticsReport(diagnostics) {
   const pendingCount = await getPendingCount();
   await chrome.storage.local.set({ selectorDiagnostics: diagnostics, pendingCount });
@@ -594,8 +741,13 @@ async function handleDiagnosticsReport(diagnostics) {
     }).catch(() => null);
     if (resp?.ok) {
       const json = await resp.json().catch(() => null);
-      if (json?.backfillRequested && !backfillInFlight) {
+      if (json?.accountCheckRequested) {
+        triggerAccountCheckInBackground();
+      }
+      if (json?.backfillRequested && !backfillInFlight && !rebuildCoordinator.isRunning()) {
         triggerBackfillInBackground();
+      } else if (json?.rebuildRequested && !backfillInFlight && !rebuildCoordinator.isRunning()) {
+        triggerRebuildInBackground();
       }
     }
   }
@@ -695,7 +847,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message.type === 'XAL_UPDATE_MISSING_X_CAPTIONS') {
-    runMissingXCaptionBackfill().then(sendResponse);
+    runMissingXCaptionBackfill({ resetSession: true, fromDesktopTrigger: false }).then(sendResponse);
+    return true;
+  }
+
+  if (message.type === 'XAL_REBUILD_GET_STATUS') {
+    (async () => {
+      const data = await chrome.storage.local.get({ rebuildCheckpoint: null }).catch(() => ({ rebuildCheckpoint: null }));
+      sendResponse({
+        running: rebuildCoordinator.isRunning(),
+        rebuildCheckpoint: data?.rebuildCheckpoint || null,
+        extensionVersion: getExtensionVersion(),
+      });
+    })();
     return true;
   }
 
@@ -715,6 +879,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         lastError: config.lastError,
         selectorDiagnostics: config.selectorDiagnostics,
         lastBackfillStatus: config.lastBackfillStatus,
+        rebuildCheckpoint: config.rebuildCheckpoint,
       });
     })();
     return true;

@@ -214,3 +214,127 @@ export interface CaptionBackfillResult {
   uniquePostsCount: number;
 }
 
+export type RebuildActionType = 'follow' | 'bookmark' | 'like';
+export type RebuildPacingPreset = 'standard' | 'new_account';
+export type RebuildRunStatus =
+  | 'draft'
+  | 'running'
+  | 'cooling_down'
+  | 'paused'
+  | 'completed'
+  | 'cancelled';
+export type RebuildItemStatus =
+  | 'pending'
+  | 'attempting'
+  | 'completed'
+  | 'already_applied'
+  | 'unavailable'
+  | 'failed'
+  | 'skipped';
+
+export interface RebuildScope {
+  includeFollows: boolean;
+  includeBookmarks: boolean;
+  includeLikes: boolean;
+  includeLiveExtension: boolean;
+  includeArchiveImport: boolean;
+  sourceAccount: string;
+}
+
+export interface RebuildItem {
+  id: string;
+  runId: string;
+  seqOrder: number;
+  actionType: RebuildActionType;
+  targetKey: string;
+  targetHandle: string | null;
+  postId: string | null;
+  targetUrl: string;
+  sourceOrigin: SourceOrigin;
+  sourceEventAt: string | null;
+  status: RebuildItemStatus;
+  attemptCount: number;
+  durationMs: number | null;
+  lastError: string | null;
+  verifiedAt: string | null;
+  updatedAt: string;
+}
+
+export interface RebuildCounts {
+  totalCount: number;
+  pendingCount: number;
+  attemptingCount: number;
+  completedCount: number;
+  alreadyAppliedCount: number;
+  unavailableCount: number;
+  failedCount: number;
+  skippedCount: number;
+  followCount: number;
+  bookmarkCount: number;
+  likeCount: number;
+}
+
+export interface RebuildRun {
+  id: string;
+  status: RebuildRunStatus;
+  destinationHandle: string;
+  pacingPreset: RebuildPacingPreset;
+  ignoreRateLimitGuardrails: boolean;
+  scope: RebuildScope;
+  pauseReason: string | null;
+  pauseDetail: string | null;
+  nextAllowedAt: string | null;
+  avgFollowMs: number;
+  avgPostMs: number;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export interface RebuildEta {
+  totalMs: number;
+  activeMs: number;
+  cooldownMs: number;
+  finishAtIso: string | null;
+  avgFollowMs: number;
+  avgPostMs: number;
+  remainingItems: number;
+}
+
+export interface RebuildBudgetWindow {
+  used: number;
+  cap: number;
+}
+
+export interface RebuildBudgetUsage {
+  follow: { m15: RebuildBudgetWindow; h1: RebuildBudgetWindow; h24: RebuildBudgetWindow };
+  bookmark: { m15: RebuildBudgetWindow; h1: RebuildBudgetWindow; h24: RebuildBudgetWindow };
+  like: { m15: RebuildBudgetWindow; h1: RebuildBudgetWindow; h24: RebuildBudgetWindow };
+}
+
+export interface RebuildPreview {
+  items: RebuildItem[];
+  counts: RebuildCounts;
+  cancelledByUndoCount: number;
+  deduplicatedCount: number;
+  availableSourceAccounts: string[];
+  eta: RebuildEta;
+}
+
+export interface RebuildAccountState {
+  handle: string | null;
+  checkedAt: string | null;
+  extensionVersion: string | null;
+  error: string | null;
+}
+
+export interface RebuildState {
+  run: RebuildRun | null;
+  counts: RebuildCounts;
+  items: RebuildItem[];
+  eta: RebuildEta;
+  budget: RebuildBudgetUsage;
+  account: RebuildAccountState;
+  rebuildRequested: boolean;
+  accountCheckRequested: boolean;
+}

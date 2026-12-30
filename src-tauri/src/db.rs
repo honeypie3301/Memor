@@ -1,7 +1,10 @@
 use crate::models::{
     ActivityEvent, ActivityFilter, ActivityPage, ActivityStats, CaptionBackfillResult,
     CaptionBackfillStatus, DatabaseInfo, ImportProgress, ImportRun, MissingXCaptionSummary,
-    MissingXPostTarget, XCaptionUpdate,
+    MissingXPostTarget, RebuildAccountState, RebuildActionBudgets, RebuildBudgetUsage,
+    RebuildBudgetWindow, RebuildCheckpointPayload, RebuildCounts, RebuildEta, RebuildItem,
+    RebuildNextResponse, RebuildOptionsPatch, RebuildPreview, RebuildRun, RebuildScope,
+    RebuildState, RebuildVerifiedTimestamps, XCaptionUpdate,
 };
 use chrono::Utc;
 use rusqlite::{params, params_from_iter, types::Value, Connection};
@@ -96,7 +99,51 @@ impl Database {
                 diagnostics_json TEXT,
                 last_backup_at TEXT
             );
-            INSERT OR IGNORE INTO sync_state (id, pending_count) VALUES (1, 0);",
+            INSERT OR IGNORE INTO sync_state (id, pending_count) VALUES (1, 0);
+
+            CREATE TABLE IF NOT EXISTS rebuild_runs (
+                id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                destination_handle TEXT NOT NULL,
+                pacing_preset TEXT NOT NULL DEFAULT 'standard',
+                ignore_rate_limit_guardrails INTEGER NOT NULL DEFAULT 0,
+                scope_json TEXT NOT NULL,
+                pause_reason TEXT,
+                pause_detail TEXT,
+                next_allowed_at TEXT,
+                avg_follow_ms INTEGER NOT NULL DEFAULT 5500,
+                avg_post_ms INTEGER NOT NULL DEFAULT 4500,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS rebuild_items (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                seq_order INTEGER NOT NULL,
+                action_type TEXT NOT NULL,
+                target_key TEXT NOT NULL,
+                target_handle TEXT,
+                post_id TEXT,
+                target_url TEXT NOT NULL,
+                source_origin TEXT NOT NULL,
+                source_event_at TEXT,
+                status TEXT NOT NULL,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER,
+                last_error TEXT,
+                verified_at TEXT,
+                updated_at TEXT NOT NULL,
+                UNIQUE(run_id, target_key),
+                FOREIGN KEY(run_id) REFERENCES rebuild_runs(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_rebuild_items_run_seq
+                ON rebuild_items(run_id, seq_order);
+            CREATE INDEX IF NOT EXISTS idx_rebuild_items_run_status
+                ON rebuild_items(run_id, status);
+            CREATE INDEX IF NOT EXISTS idx_rebuild_items_verified
+                ON rebuild_items(action_type, verified_at);",
         )
         .map_err(|e| format!("Schema migration failed: {e}"))?;
 
@@ -804,6 +851,1095 @@ impl Database {
             missing_rows: summary.missing_rows,
             unique_posts_count: summary.unique_posts_count,
         })
+    }
+
+    pub fn build_rebuild_preview(
+        &self,
+        scope: &RebuildScope,
+        pacing_preset: &str,
+        ignore_rate_limit_guardrails: bool,
+    ) -> Result<RebuildPreview, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let preset = normalize_pacing_preset(pacing_preset);
+        let source_filter = normalize_handle_rs(&scope.source_account);
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, event_type, source_origin, account_username, post_id, post_url,
+                        post_author_handle, target_username, target_url, activity_at, captured_at
+                 FROM activities
+                 WHERE platform = 'x'",
+            )
+            .map_err(|e| format!("Rebuild preview query prepare failed: {e}"))?;
+
+        struct RawRow {
+            id: String,
+            event_type: String,
+            source_origin: String,
+            account_username: Option<String>,
+            post_id: Option<String>,
+            post_url: Option<String>,
+            post_author_handle: Option<String>,
+            target_username: Option<String>,
+            target_url: Option<String>,
+            activity_at: Option<String>,
+            captured_at: String,
+        }
+
+        struct ReducedEntry {
+            action_type: String,
+            positive: bool,
+            target_key: String,
+            target_handle: Option<String>,
+            post_id: Option<String>,
+            target_url: String,
+            source_origin: String,
+            source_event_at: Option<String>,
+            latest_has_activity_at: bool,
+            latest_ts: i64,
+            latest_is_live: bool,
+            latest_id: String,
+        }
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(RawRow {
+                    id: row.get(0)?,
+                    event_type: row.get(1)?,
+                    source_origin: row.get(2)?,
+                    account_username: row.get(3)?,
+                    post_id: row.get(4)?,
+                    post_url: row.get(5)?,
+                    post_author_handle: row.get(6)?,
+                    target_username: row.get(7)?,
+                    target_url: row.get(8)?,
+                    activity_at: row.get(9)?,
+                    captured_at: row.get(10)?,
+                })
+            })
+            .map_err(|e| format!("Rebuild preview read failed: {e}"))?;
+
+        let mut source_accounts = BTreeSet::new();
+        let mut reduced: HashMap<String, ReducedEntry> = HashMap::new();
+        let mut total_matched: i64 = 0;
+
+        for row_res in rows {
+            let row = row_res.map_err(|e| format!("Rebuild row decode failed: {e}"))?;
+            if let Some(ref acc) = row.account_username {
+                let norm = normalize_handle_rs(acc);
+                if !norm.is_empty() {
+                    source_accounts.insert(norm);
+                }
+            }
+            if row.source_origin == "live_extension" && !scope.include_live_extension {
+                continue;
+            }
+            if row.source_origin == "archive_import" && !scope.include_archive_import {
+                continue;
+            }
+            if !source_filter.is_empty() {
+                let row_acc = row
+                    .account_username
+                    .as_deref()
+                    .map(normalize_handle_rs)
+                    .unwrap_or_default();
+                if row_acc != source_filter {
+                    continue;
+                }
+            }
+
+            let (action_type, positive, target_key, target_handle, post_id, target_url) =
+                match row.event_type.as_str() {
+                    "follow" | "unfollow" => {
+                        if !scope.include_follows {
+                            continue;
+                        }
+                        let raw_handle = row
+                            .target_username
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                row.target_url
+                                    .as_deref()
+                                    .and_then(|u| u.trim_end_matches('/').rsplit('/').next())
+                            });
+                        let Some(h) = raw_handle.map(normalize_handle_rs).filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        (
+                            "follow".to_string(),
+                            row.event_type == "follow",
+                            format!("follow:{h}"),
+                            Some(h.clone()),
+                            None,
+                            format!("https://x.com/{h}"),
+                        )
+                    }
+                    "bookmark" | "unbookmark" | "like" | "unlike" => {
+                        let is_bookmark =
+                            row.event_type == "bookmark" || row.event_type == "unbookmark";
+                        if is_bookmark && !scope.include_bookmarks {
+                            continue;
+                        }
+                        if !is_bookmark && !scope.include_likes {
+                            continue;
+                        }
+                        let Some(url) = normalize_x_backfill_url(
+                            row.post_id.as_deref(),
+                            row.post_url.as_deref(),
+                            row.post_author_handle.as_deref(),
+                        ) else {
+                            continue;
+                        };
+                        let pid = clean_numeric_post_id(row.post_id.as_deref())
+                            .or_else(|| extract_post_id(&url))
+                            .or_else(|| {
+                                row.post_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            });
+                        let key = if let Some(ref id_val) = pid {
+                            if id_val.chars().all(|c| c.is_ascii_digit()) {
+                                format!("post:{id_val}")
+                            } else {
+                                format!("url:{}", url.to_ascii_lowercase())
+                            }
+                        } else {
+                            format!("url:{}", url.to_ascii_lowercase())
+                        };
+                        let action = if is_bookmark { "bookmark" } else { "like" };
+                        let positive =
+                            row.event_type == "bookmark" || row.event_type == "like";
+                        let handle = row
+                            .post_author_handle
+                            .as_deref()
+                            .map(normalize_handle_rs)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                extract_handle_from_url(&url).map(|s| normalize_handle_rs(&s))
+                            });
+                        (
+                            action.to_string(),
+                            positive,
+                            format!("{action}:{key}"),
+                            handle,
+                            pid,
+                            url,
+                        )
+                    }
+                    _ => continue,
+                };
+
+            total_matched += 1;
+            let has_act = row.activity_at.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let ts_str = row.activity_at.as_deref().unwrap_or(&row.captured_at);
+            let ts = chrono::DateTime::parse_from_rfc3339(ts_str)
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or(0);
+            let is_live = row.source_origin == "live_extension";
+
+            let should_replace = match reduced.get(&target_key) {
+                None => true,
+                Some(existing) => {
+                    if has_act && !existing.latest_has_activity_at {
+                        true
+                    } else if !has_act && existing.latest_has_activity_at {
+                        false
+                    } else if ts != existing.latest_ts {
+                        ts > existing.latest_ts
+                    } else if is_live && !existing.latest_is_live {
+                        true
+                    } else if !is_live && existing.latest_is_live {
+                        false
+                    } else {
+                        row.id > existing.latest_id
+                    }
+                }
+            };
+
+            if should_replace {
+                let source_event_at = row.activity_at.clone().or_else(|| Some(row.captured_at.clone()));
+                if let Some(existing) = reduced.get_mut(&target_key) {
+                    existing.positive = positive;
+                    existing.target_handle = target_handle.or_else(|| existing.target_handle.clone());
+                    existing.post_id = post_id.or_else(|| existing.post_id.clone());
+                    existing.target_url = target_url;
+                    existing.source_origin = row.source_origin;
+                    existing.source_event_at = source_event_at;
+                    existing.latest_has_activity_at = has_act;
+                    existing.latest_ts = ts;
+                    existing.latest_is_live = is_live;
+                    existing.latest_id = row.id;
+                } else {
+                    reduced.insert(
+                        target_key.clone(),
+                        ReducedEntry {
+                            action_type,
+                            positive,
+                            target_key,
+                            target_handle,
+                            post_id,
+                            target_url,
+                            source_origin: row.source_origin,
+                            source_event_at,
+                            latest_has_activity_at: has_act,
+                            latest_ts: ts,
+                            latest_is_live: is_live,
+                            latest_id: row.id,
+                        },
+                    );
+                }
+            }
+        }
+
+        let deduplicated_count = (total_matched - reduced.len() as i64).max(0);
+        let mut cancelled_by_undo_count = 0i64;
+        let mut survivors: Vec<ReducedEntry> = Vec::new();
+        for entry in reduced.into_values() {
+            if entry.positive {
+                survivors.push(entry);
+            } else {
+                cancelled_by_undo_count += 1;
+            }
+        }
+
+        survivors.sort_by(|a, b| {
+            action_order_rank(&a.action_type)
+                .cmp(&action_order_rank(&b.action_type))
+                .then_with(|| b.latest_ts.cmp(&a.latest_ts))
+                .then_with(|| a.target_key.cmp(&b.target_key))
+        });
+
+        let now_iso = Utc::now().to_rfc3339();
+        let items: Vec<RebuildItem> = survivors
+            .into_iter()
+            .enumerate()
+            .map(|(idx, e)| RebuildItem {
+                id: format!("preview_{}_{}", idx + 1, e.target_key),
+                run_id: "preview".to_string(),
+                seq_order: (idx + 1) as i64,
+                action_type: e.action_type,
+                target_key: e.target_key,
+                target_handle: e.target_handle,
+                post_id: e.post_id,
+                target_url: e.target_url,
+                source_origin: e.source_origin,
+                source_event_at: e.source_event_at,
+                status: "pending".to_string(),
+                attempt_count: 0,
+                duration_ms: None,
+                last_error: None,
+                verified_at: None,
+                updated_at: now_iso.clone(),
+            })
+            .collect();
+
+        let counts = compute_rebuild_counts(&items);
+        let remaining_actions: Vec<String> = items.iter().map(|i| i.action_type.clone()).collect();
+        let now_ms = Utc::now().timestamp_millis();
+        let eta = estimate_rebuild_eta_rs(
+            &remaining_actions,
+            &RebuildVerifiedTimestamps::default(),
+            preset,
+            ignore_rate_limit_guardrails,
+            now_ms,
+            5500,
+            4500,
+        );
+
+        Ok(RebuildPreview {
+            items,
+            counts,
+            cancelled_by_undo_count,
+            deduplicated_count,
+            available_source_accounts: source_accounts.into_iter().collect(),
+            eta,
+        })
+    }
+
+    pub fn create_rebuild_run(
+        &self,
+        scope: &RebuildScope,
+        destination_handle: &str,
+        pacing_preset: &str,
+        ignore_rate_limit_guardrails: bool,
+    ) -> Result<RebuildState, String> {
+        let dest = normalize_handle_rs(destination_handle);
+        if dest.is_empty() {
+            return Err("Destination X account handle is required.".to_string());
+        }
+        let preset = normalize_pacing_preset(pacing_preset);
+        let preview = self.build_rebuild_preview(scope, preset, ignore_rate_limit_guardrails)?;
+        if preview.items.is_empty() {
+            return Err("No X actions match the current rebuild scope.".to_string());
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let run_id = format!("rbrun_{}", Utc::now().timestamp_millis());
+        let scope_json = serde_json::to_string(scope).map_err(|e| format!("Scope serialize failed: {e}"))?;
+
+        {
+            let mut conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("Rebuild start transaction failed: {e}"))?;
+
+            // Cancel any older active run before creating the new one
+            tx.execute(
+                "UPDATE rebuild_runs
+                 SET status = 'cancelled', pause_reason = 'superseded', updated_at = ?1
+                 WHERE status IN ('running', 'cooling_down', 'paused')",
+                params![&now],
+            )
+            .map_err(|e| format!("Failed superseding previous rebuild run: {e}"))?;
+
+            tx.execute(
+                "INSERT INTO rebuild_runs (
+                    id, status, destination_handle, pacing_preset, ignore_rate_limit_guardrails,
+                    scope_json, pause_reason, pause_detail, next_allowed_at,
+                    avg_follow_ms, avg_post_ms, created_at, updated_at, completed_at
+                ) VALUES (?1, 'running', ?2, ?3, ?4, ?5, NULL, NULL, NULL, 5500, 4500, ?6, ?6, NULL)",
+                params![
+                    &run_id,
+                    &dest,
+                    preset,
+                    if ignore_rate_limit_guardrails { 1i64 } else { 0i64 },
+                    &scope_json,
+                    &now
+                ],
+            )
+            .map_err(|e| format!("Failed inserting rebuild run: {e}"))?;
+
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO rebuild_items (
+                            id, run_id, seq_order, action_type, target_key, target_handle,
+                            post_id, target_url, source_origin, source_event_at, status,
+                            attempt_count, duration_ms, last_error, verified_at, updated_at
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', 0, NULL, NULL, NULL, ?11)",
+                    )
+                    .map_err(|e| format!("Rebuild item insert prepare failed: {e}"))?;
+                for item in &preview.items {
+                    let item_id = format!("{run_id}_{}", item.seq_order);
+                    stmt.execute(params![
+                        &item_id,
+                        &run_id,
+                        item.seq_order,
+                        &item.action_type,
+                        &item.target_key,
+                        &item.target_handle,
+                        &item.post_id,
+                        &item.target_url,
+                        &item.source_origin,
+                        &item.source_event_at,
+                        &now
+                    ])
+                    .map_err(|e| format!("Rebuild item insert failed: {e}"))?;
+                }
+            }
+
+            tx.commit()
+                .map_err(|e| format!("Failed committing rebuild run: {e}"))?;
+        }
+
+        self.get_rebuild_state(Some(&run_id))
+    }
+
+    pub fn get_rebuild_state(&self, run_id: Option<&str>) -> Result<RebuildState, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let run = read_rebuild_run(&conn, run_id)?;
+        let now_ms = Utc::now().timestamp_millis();
+        let verified_ts = read_recent_verified_timestamps(&conn, now_ms)?;
+
+        let Some(run_val) = run else {
+            return Ok(RebuildState {
+                run: None,
+                counts: RebuildCounts::default(),
+                items: Vec::new(),
+                eta: estimate_rebuild_eta_rs(&[], &verified_ts, "standard", true, now_ms, 5500, 4500),
+                budget: compute_budget_usage_rs(&verified_ts, now_ms, "standard"),
+                account: RebuildAccountState::default(),
+                rebuild_requested: false,
+                account_check_requested: false,
+            });
+        };
+
+        let items = read_rebuild_items(&conn, &run_val.id)?;
+        let counts = compute_rebuild_counts(&items);
+        let remaining_actions: Vec<String> = items
+            .iter()
+            .filter(|i| i.status == "pending" || i.status == "attempting")
+            .map(|i| i.action_type.clone())
+            .collect();
+        let eta = estimate_rebuild_eta_rs(
+            &remaining_actions,
+            &verified_ts,
+            &run_val.pacing_preset,
+            run_val.ignore_rate_limit_guardrails,
+            now_ms,
+            run_val.avg_follow_ms,
+            run_val.avg_post_ms,
+        );
+        let budget = compute_budget_usage_rs(&verified_ts, now_ms, &run_val.pacing_preset);
+        let rebuild_requested = run_val.status == "running" || run_val.status == "cooling_down";
+
+        Ok(RebuildState {
+            run: Some(run_val),
+            counts,
+            items,
+            eta,
+            budget,
+            account: RebuildAccountState::default(),
+            rebuild_requested,
+            account_check_requested: false,
+        })
+    }
+
+    pub fn set_rebuild_run_status(
+        &self,
+        run_id: &str,
+        status: &str,
+        pause_reason: Option<&str>,
+        pause_detail: Option<&str>,
+        next_allowed_at: Option<&str>,
+    ) -> Result<RebuildState, String> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let completed_at = if status == "completed" {
+                Some(now.clone())
+            } else {
+                None
+            };
+            conn.execute(
+                "UPDATE rebuild_runs
+                 SET status = ?1,
+                     pause_reason = ?2,
+                     pause_detail = ?3,
+                     next_allowed_at = ?4,
+                     updated_at = ?5,
+                     completed_at = COALESCE(?6, completed_at)
+                 WHERE id = ?7",
+                params![
+                    status,
+                    pause_reason,
+                    pause_detail,
+                    next_allowed_at,
+                    &now,
+                    completed_at,
+                    run_id
+                ],
+            )
+            .map_err(|e| format!("Failed updating rebuild run status: {e}"))?;
+        }
+        self.get_rebuild_state(Some(run_id))
+    }
+
+    pub fn update_rebuild_run_options(
+        &self,
+        run_id: &str,
+        patch: &RebuildOptionsPatch,
+    ) -> Result<RebuildState, String> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let current = read_rebuild_run(&conn, Some(run_id))?
+                .ok_or_else(|| "Rebuild run not found.".to_string())?;
+            let next_ignore = patch
+                .ignore_rate_limit_guardrails
+                .unwrap_or(current.ignore_rate_limit_guardrails);
+            let next_preset = patch
+                .pacing_preset
+                .as_deref()
+                .map(normalize_pacing_preset)
+                .unwrap_or_else(|| current.pacing_preset.as_str());
+            let wake_now = next_ignore && current.status == "cooling_down";
+            let next_status = if wake_now {
+                "running"
+            } else {
+                current.status.as_str()
+            };
+            let next_allowed: Option<String> = if wake_now {
+                None
+            } else {
+                current.next_allowed_at.clone()
+            };
+
+            conn.execute(
+                "UPDATE rebuild_runs
+                 SET ignore_rate_limit_guardrails = ?1,
+                     pacing_preset = ?2,
+                     status = ?3,
+                     next_allowed_at = ?4,
+                     updated_at = ?5
+                 WHERE id = ?6",
+                params![
+                    if next_ignore { 1i64 } else { 0i64 },
+                    next_preset,
+                    next_status,
+                    next_allowed,
+                    &now,
+                    run_id
+                ],
+            )
+            .map_err(|e| format!("Failed updating rebuild options: {e}"))?;
+        }
+        self.get_rebuild_state(Some(run_id))
+    }
+
+    pub fn get_next_rebuild_item(
+        &self,
+        account_check_requested: bool,
+    ) -> Result<RebuildNextResponse, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let now_ms = Utc::now().timestamp_millis();
+        let verified_timestamps = read_recent_verified_timestamps(&conn, now_ms)?;
+        let Some(run) = read_rebuild_run(&conn, None)? else {
+            return Ok(RebuildNextResponse {
+                run: None,
+                item: None,
+                verified_timestamps,
+                account_check_requested,
+            });
+        };
+
+        let item = if run.status == "running" || run.status == "cooling_down" {
+            read_next_pending_or_attempting_item(&conn, &run.id)?
+        } else {
+            None
+        };
+
+        Ok(RebuildNextResponse {
+            run: Some(run),
+            item,
+            verified_timestamps,
+            account_check_requested,
+        })
+    }
+
+    pub fn apply_rebuild_checkpoint(
+        &self,
+        payload: &RebuildCheckpointPayload,
+    ) -> Result<RebuildState, String> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let mut conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("Rebuild checkpoint transaction failed: {e}"))?;
+            let current_run = read_rebuild_run(&tx, Some(&payload.run_id))?
+                .ok_or_else(|| "Rebuild run not found.".to_string())?;
+
+            let mut next_avg_follow = current_run.avg_follow_ms;
+            let mut next_avg_post = current_run.avg_post_ms;
+
+            if let Some(ref item_id) = payload.item_id {
+                let action_type: Option<String> = tx
+                    .query_row(
+                        "SELECT action_type FROM rebuild_items WHERE id = ?1 AND run_id = ?2",
+                        params![item_id, &payload.run_id],
+                        |r| r.get(0),
+                    )
+                    .ok();
+
+                if let Some(ref status) = payload.item_status {
+                    let inc = payload.attempt_increment.unwrap_or(0).max(0);
+                    let verified = payload.verified_at.as_deref().or_else(|| {
+                        if status == "completed" || status == "already_applied" {
+                            Some(now.as_str())
+                        } else {
+                            None
+                        }
+                    });
+                    tx.execute(
+                        "UPDATE rebuild_items
+                         SET status = ?1,
+                             attempt_count = attempt_count + ?2,
+                             duration_ms = COALESCE(?3, duration_ms),
+                             last_error = ?4,
+                             verified_at = COALESCE(?5, verified_at),
+                             updated_at = ?6
+                         WHERE id = ?7 AND run_id = ?8",
+                        params![
+                            status,
+                            inc,
+                            payload.duration_ms,
+                            payload.last_error,
+                            verified,
+                            &now,
+                            item_id,
+                            &payload.run_id
+                        ],
+                    )
+                    .map_err(|e| format!("Failed updating rebuild item: {e}"))?;
+                }
+
+                if let (Some(dur), Some(act)) = (payload.duration_ms, action_type) {
+                    if dur > 500 && dur < 120_000 {
+                        if act == "follow" {
+                            next_avg_follow = ((dur as f64) * 0.3 + (next_avg_follow as f64) * 0.7).round() as i64;
+                        } else {
+                            next_avg_post = ((dur as f64) * 0.3 + (next_avg_post as f64) * 0.7).round() as i64;
+                        }
+                    }
+                }
+            }
+
+            let remaining: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM rebuild_items
+                     WHERE run_id = ?1 AND status IN ('pending', 'attempting')",
+                    params![&payload.run_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+
+            let user_stopped =
+                current_run.status == "paused" || current_run.status == "cancelled";
+            let (next_status, next_reason, next_detail, next_allowed, completed_at) =
+                if remaining == 0 && current_run.status != "cancelled" {
+                    (
+                        "completed".to_string(),
+                        None,
+                        None,
+                        None,
+                        Some(now.clone()),
+                    )
+                } else if user_stopped {
+                    (
+                        current_run.status.clone(),
+                        current_run.pause_reason.clone(),
+                        current_run.pause_detail.clone(),
+                        None,
+                        current_run.completed_at.clone(),
+                    )
+                } else if let Some(ref incoming_status) = payload.run_status {
+                    // Never allow an in-flight cooldown write if the user just turned ignore guardrails ON
+                    if incoming_status == "cooling_down" && current_run.ignore_rate_limit_guardrails {
+                        (
+                            "running".to_string(),
+                            None,
+                            None,
+                            None,
+                            current_run.completed_at.clone(),
+                        )
+                    } else {
+                        (
+                            incoming_status.clone(),
+                            payload.pause_reason.clone(),
+                            payload.pause_detail.clone(),
+                            payload.next_allowed_at.clone(),
+                            if incoming_status == "completed" {
+                                Some(now.clone())
+                            } else {
+                                current_run.completed_at.clone()
+                            },
+                        )
+                    }
+                } else {
+                    (
+                        current_run.status.clone(),
+                        current_run.pause_reason.clone(),
+                        current_run.pause_detail.clone(),
+                        current_run.next_allowed_at.clone(),
+                        current_run.completed_at.clone(),
+                    )
+                };
+
+            tx.execute(
+                "UPDATE rebuild_runs
+                 SET status = ?1,
+                     pause_reason = ?2,
+                     pause_detail = ?3,
+                     next_allowed_at = ?4,
+                     avg_follow_ms = ?5,
+                     avg_post_ms = ?6,
+                     updated_at = ?7,
+                     completed_at = ?8
+                 WHERE id = ?9",
+                params![
+                    next_status,
+                    next_reason,
+                    next_detail,
+                    next_allowed,
+                    next_avg_follow,
+                    next_avg_post,
+                    &now,
+                    completed_at,
+                    &payload.run_id
+                ],
+            )
+            .map_err(|e| format!("Failed updating rebuild run checkpoint: {e}"))?;
+
+            tx.commit()
+                .map_err(|e| format!("Failed committing rebuild checkpoint: {e}"))?;
+        }
+        self.get_rebuild_state(Some(&payload.run_id))
+    }
+}
+
+fn normalize_handle_rs(raw: &str) -> String {
+    raw.trim().trim_start_matches('@').to_ascii_lowercase()
+}
+
+fn normalize_pacing_preset(raw: &str) -> &'static str {
+    if raw == "new_account" {
+        "new_account"
+    } else {
+        "standard"
+    }
+}
+
+fn action_order_rank(action: &str) -> i32 {
+    match action {
+        "follow" => 0,
+        "bookmark" => 1,
+        "like" => 2,
+        _ => 3,
+    }
+}
+
+fn compute_rebuild_counts(items: &[RebuildItem]) -> RebuildCounts {
+    let mut counts = RebuildCounts::default();
+    counts.total_count = items.len() as i64;
+    for item in items {
+        match item.action_type.as_str() {
+            "follow" => counts.follow_count += 1,
+            "bookmark" => counts.bookmark_count += 1,
+            "like" => counts.like_count += 1,
+            _ => {}
+        }
+        match item.status.as_str() {
+            "pending" => counts.pending_count += 1,
+            "attempting" => counts.attempting_count += 1,
+            "completed" => counts.completed_count += 1,
+            "already_applied" => counts.already_applied_count += 1,
+            "unavailable" => counts.unavailable_count += 1,
+            "failed" => counts.failed_count += 1,
+            "skipped" => counts.skipped_count += 1,
+            _ => {}
+        }
+    }
+    counts
+}
+
+fn read_rebuild_run(conn: &Connection, run_id: Option<&str>) -> Result<Option<RebuildRun>, String> {
+    let mut parse_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RebuildRun> {
+        let scope_json: String = row.get(5)?;
+        let scope: RebuildScope = serde_json::from_str(&scope_json).unwrap_or_default();
+        let ignore_int: i64 = row.get(4)?;
+        Ok(RebuildRun {
+            id: row.get(0)?,
+            status: row.get(1)?,
+            destination_handle: row.get(2)?,
+            pacing_preset: row.get(3)?,
+            ignore_rate_limit_guardrails: ignore_int != 0,
+            scope,
+            pause_reason: row.get(6)?,
+            pause_detail: row.get(7)?,
+            next_allowed_at: row.get(8)?,
+            avg_follow_ms: row.get(9)?,
+            avg_post_ms: row.get(10)?,
+            created_at: row.get(11)?,
+            updated_at: row.get(12)?,
+            completed_at: row.get(13)?,
+        })
+    };
+
+    let res = if let Some(id) = run_id {
+        conn.query_row(
+            "SELECT id, status, destination_handle, pacing_preset, ignore_rate_limit_guardrails,
+                    scope_json, pause_reason, pause_detail, next_allowed_at,
+                    avg_follow_ms, avg_post_ms, created_at, updated_at, completed_at
+             FROM rebuild_runs WHERE id = ?1",
+            params![id],
+            &mut parse_row,
+        )
+    } else {
+        conn.query_row(
+            "SELECT id, status, destination_handle, pacing_preset, ignore_rate_limit_guardrails,
+                    scope_json, pause_reason, pause_detail, next_allowed_at,
+                    avg_follow_ms, avg_post_ms, created_at, updated_at, completed_at
+             FROM rebuild_runs ORDER BY updated_at DESC LIMIT 1",
+            [],
+            &mut parse_row,
+        )
+    };
+
+    match res {
+        Ok(r) => Ok(Some(r)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(format!("Failed reading rebuild run: {e}")),
+    }
+}
+
+fn read_rebuild_items(conn: &Connection, run_id: &str) -> Result<Vec<RebuildItem>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, run_id, seq_order, action_type, target_key, target_handle,
+                    post_id, target_url, source_origin, source_event_at, status,
+                    attempt_count, duration_ms, last_error, verified_at, updated_at
+             FROM rebuild_items
+             WHERE run_id = ?1
+             ORDER BY seq_order ASC",
+        )
+        .map_err(|e| format!("Failed preparing rebuild items query: {e}"))?;
+    let rows = stmt
+        .query_map(params![run_id], |row| {
+            Ok(RebuildItem {
+                id: row.get(0)?,
+                run_id: row.get(1)?,
+                seq_order: row.get(2)?,
+                action_type: row.get(3)?,
+                target_key: row.get(4)?,
+                target_handle: row.get(5)?,
+                post_id: row.get(6)?,
+                target_url: row.get(7)?,
+                source_origin: row.get(8)?,
+                source_event_at: row.get(9)?,
+                status: row.get(10)?,
+                attempt_count: row.get(11)?,
+                duration_ms: row.get(12)?,
+                last_error: row.get(13)?,
+                verified_at: row.get(14)?,
+                updated_at: row.get(15)?,
+            })
+        })
+        .map_err(|e| format!("Failed reading rebuild items: {e}"))?;
+    let mut items = Vec::new();
+    for r in rows {
+        items.push(r.map_err(|e| format!("Rebuild item decode failed: {e}"))?);
+    }
+    Ok(items)
+}
+
+fn read_next_pending_or_attempting_item(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Option<RebuildItem>, String> {
+    let res = conn.query_row(
+        "SELECT id, run_id, seq_order, action_type, target_key, target_handle,
+                post_id, target_url, source_origin, source_event_at, status,
+                attempt_count, duration_ms, last_error, verified_at, updated_at
+         FROM rebuild_items
+         WHERE run_id = ?1 AND status IN ('attempting', 'pending')
+         ORDER BY CASE WHEN status = 'attempting' THEN 0 ELSE 1 END, seq_order ASC
+         LIMIT 1",
+        params![run_id],
+        |row| {
+            Ok(RebuildItem {
+                id: row.get(0)?,
+                run_id: row.get(1)?,
+                seq_order: row.get(2)?,
+                action_type: row.get(3)?,
+                target_key: row.get(4)?,
+                target_handle: row.get(5)?,
+                post_id: row.get(6)?,
+                target_url: row.get(7)?,
+                source_origin: row.get(8)?,
+                source_event_at: row.get(9)?,
+                status: row.get(10)?,
+                attempt_count: row.get(11)?,
+                duration_ms: row.get(12)?,
+                last_error: row.get(13)?,
+                verified_at: row.get(14)?,
+                updated_at: row.get(15)?,
+            })
+        },
+    );
+    match res {
+        Ok(item) => Ok(Some(item)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(format!("Failed reading next rebuild item: {e}")),
+    }
+}
+
+fn read_recent_verified_timestamps(
+    conn: &Connection,
+    now_ms: i64,
+) -> Result<RebuildVerifiedTimestamps, String> {
+    let cutoff_ms = now_ms - 24 * 60 * 60 * 1000;
+    let mut out = RebuildVerifiedTimestamps::default();
+    let mut stmt = conn
+        .prepare(
+            "SELECT action_type, verified_at FROM rebuild_items
+             WHERE status = 'completed' AND verified_at IS NOT NULL",
+        )
+        .map_err(|e| format!("Failed querying verified timestamps: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .map_err(|e| format!("Failed reading verified timestamps: {e}"))?;
+    for r in rows {
+        let (act, ts_str) = r.map_err(|e| format!("Verified ts decode failed: {e}"))?;
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&ts_str) {
+            let ms = dt.timestamp_millis();
+            if ms >= cutoff_ms && ms <= now_ms + 5000 {
+                match act.as_str() {
+                    "follow" => out.follow.push(ms),
+                    "bookmark" => out.bookmark.push(ms),
+                    "like" => out.like.push(ms),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn caps_for_preset(preset: &str, action: &str) -> (i64, i64, i64) {
+    match (preset, action) {
+        ("new_account", "follow") => (5, 12, 40),
+        ("new_account", "bookmark") => (12, 25, 100),
+        ("new_account", _) => (10, 20, 80),
+        (_, "follow") => (12, 30, 120),
+        (_, "bookmark") => (25, 60, 250),
+        _ => (20, 50, 200),
+    }
+}
+
+fn compute_budget_usage_rs(
+    ts: &RebuildVerifiedTimestamps,
+    now_ms: i64,
+    preset: &str,
+) -> RebuildBudgetUsage {
+    let make_for = |arr: &[i64], action: &str| {
+        let (c15, c1h, c24) = caps_for_preset(preset, action);
+        let cnt = |w: i64| arr.iter().filter(|&&t| t <= now_ms && now_ms - t < w).count() as i64;
+        RebuildActionBudgets {
+            m15: RebuildBudgetWindow { used: cnt(15 * 60_000), cap: c15 },
+            h1: RebuildBudgetWindow { used: cnt(60 * 60_000), cap: c1h },
+            h24: RebuildBudgetWindow { used: cnt(24 * 60 * 60_000), cap: c24 },
+        }
+    };
+    RebuildBudgetUsage {
+        follow: make_for(&ts.follow, "follow"),
+        bookmark: make_for(&ts.bookmark, "bookmark"),
+        like: make_for(&ts.like, "like"),
+    }
+}
+
+fn estimate_rebuild_eta_rs(
+    remaining_actions: &[String],
+    ts: &RebuildVerifiedTimestamps,
+    preset: &str,
+    ignore_guardrails: bool,
+    now_ms: i64,
+    avg_follow_ms: i64,
+    avg_post_ms: i64,
+) -> RebuildEta {
+    let follow_exec = avg_follow_ms.max(1500);
+    let post_exec = avg_post_ms.max(1500);
+
+    if remaining_actions.is_empty() {
+        return RebuildEta {
+            total_ms: 0,
+            active_ms: 0,
+            cooldown_ms: 0,
+            finish_at_iso: chrono::DateTime::from_timestamp_millis(now_ms).map(|d| d.to_rfc3339()),
+            avg_follow_ms: follow_exec,
+            avg_post_ms: post_exec,
+            remaining_items: 0,
+        };
+    }
+
+    let mut active_ms = 0i64;
+    let mut cooldown_ms = 0i64;
+
+    if ignore_guardrails {
+        for (i, action) in remaining_actions.iter().enumerate() {
+            active_ms += if action == "follow" { follow_exec } else { post_exec };
+            if i + 1 < remaining_actions.len() {
+                active_ms += if action == "follow" { 2250 } else { 1500 };
+            }
+        }
+        return RebuildEta {
+            total_ms: active_ms,
+            active_ms,
+            cooldown_ms: 0,
+            finish_at_iso: chrono::DateTime::from_timestamp_millis(now_ms + active_ms)
+                .map(|d| d.to_rfc3339()),
+            avg_follow_ms: follow_exec,
+            avg_post_ms: post_exec,
+            remaining_items: remaining_actions.len() as i64,
+        };
+    }
+
+    let (break_every, break_dur) = if preset == "new_account" {
+        (10i64, 360_000i64)
+    } else {
+        (18i64, 180_000i64)
+    };
+    let mut h_follow = ts.follow.clone();
+    let mut h_bookmark = ts.bookmark.clone();
+    let mut h_like = ts.like.clone();
+    h_follow.sort_unstable();
+    h_bookmark.sort_unstable();
+    h_like.sort_unstable();
+
+    let mut sim_now = now_ms;
+    let mut since_break = 0i64;
+
+    for (i, action) in remaining_actions.iter().enumerate() {
+        let (c15, c1h, c24) = caps_for_preset(preset, action);
+        let hist = match action.as_str() {
+            "follow" => &mut h_follow,
+            "bookmark" => &mut h_bookmark,
+            _ => &mut h_like,
+        };
+        let mut wait_until = sim_now;
+        for (cap, win) in [(c15, 15 * 60_000i64), (c1h, 60 * 60_000i64), (c24, 24 * 60 * 60_000i64)] {
+            let active_in: Vec<i64> = hist.iter().copied().filter(|&t| sim_now - t < win).collect();
+            if active_in.len() as i64 >= cap {
+                let idx = active_in.len() - cap as usize;
+                let unlock = active_in[idx] + win;
+                if unlock > wait_until {
+                    wait_until = unlock;
+                }
+            }
+        }
+        if wait_until > sim_now {
+            cooldown_ms += wait_until - sim_now;
+            sim_now = wait_until;
+        }
+        let exec = if action == "follow" { follow_exec } else { post_exec };
+        active_ms += exec;
+        sim_now += exec;
+        hist.push(sim_now);
+        since_break += 1;
+
+        if i + 1 < remaining_actions.len() {
+            let spacing = match (preset, action.as_str()) {
+                ("new_account", "follow") => 67_500,
+                ("new_account", "bookmark") => 30_000,
+                ("new_account", _) => 37_500,
+                (_, "follow") => 26_500,
+                (_, "bookmark") => 12_000,
+                _ => 15_000,
+            };
+            cooldown_ms += spacing;
+            sim_now += spacing;
+            if since_break >= break_every {
+                cooldown_ms += break_dur;
+                sim_now += break_dur;
+                since_break = 0;
+            }
+        }
+    }
+
+    let total_ms = active_ms + cooldown_ms;
+    RebuildEta {
+        total_ms,
+        active_ms,
+        cooldown_ms,
+        finish_at_iso: chrono::DateTime::from_timestamp_millis(now_ms + total_ms)
+            .map(|d| d.to_rfc3339()),
+        avg_follow_ms: follow_exec,
+        avg_post_ms: post_exec,
+        remaining_items: remaining_actions.len() as i64,
     }
 }
 

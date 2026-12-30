@@ -12,7 +12,8 @@ use directories::ProjectDirs;
 use models::{
     ActivityEvent, ActivityFilter, ActivityPage, ActivityStats, BridgeConfig, BridgeConfigPatch,
     BrowserInfo, CaptionBackfillResult, DatabaseInfo, DesktopPrefs, DesktopPrefsPatch,
-    ExtensionDiagnostics, ImportRun, MissingXCaptionSummary, SelectorDiagnostic, XCaptionUpdate,
+    ExtensionDiagnostics, ImportRun, MissingXCaptionSummary, RebuildOptionsPatch, RebuildPreview,
+    RebuildScope, RebuildState, SelectorDiagnostic, XCaptionUpdate,
 };
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
@@ -122,6 +123,106 @@ fn apply_x_caption_updates(
         let _ = app.emit("activities_updated", true);
     }
     Ok(result)
+}
+
+fn hydrate_rebuild_state(state: &AppState, mut st: RebuildState) -> RebuildState {
+    let still_active = st
+        .run
+        .as_ref()
+        .is_some_and(|r| r.status == "running" || r.status == "cooling_down");
+    state
+        .bridge
+        .rebuild_requested
+        .store(still_active, Ordering::SeqCst);
+    st.rebuild_requested = still_active;
+    st.account = state.bridge.get_detected_account();
+    st.account_check_requested = state
+        .bridge
+        .account_check_requested
+        .load(Ordering::SeqCst);
+    st
+}
+
+#[tauri::command]
+fn build_rebuild_preview(
+    state: State<'_, AppState>,
+    scope: RebuildScope,
+    pacing_preset: String,
+    ignore_rate_limit_guardrails: bool,
+) -> Result<RebuildPreview, String> {
+    state
+        .db
+        .build_rebuild_preview(&scope, &pacing_preset, ignore_rate_limit_guardrails)
+}
+
+#[tauri::command]
+fn start_rebuild(
+    state: State<'_, AppState>,
+    scope: RebuildScope,
+    destination_handle: String,
+    pacing_preset: String,
+    ignore_rate_limit_guardrails: bool,
+) -> Result<RebuildState, String> {
+    let st = state.db.create_rebuild_run(
+        &scope,
+        &destination_handle,
+        &pacing_preset,
+        ignore_rate_limit_guardrails,
+    )?;
+    Ok(hydrate_rebuild_state(&state, st))
+}
+
+#[tauri::command]
+fn get_rebuild_state(
+    state: State<'_, AppState>,
+    run_id: Option<String>,
+) -> Result<RebuildState, String> {
+    let st = state.db.get_rebuild_state(run_id.as_deref())?;
+    Ok(hydrate_rebuild_state(&state, st))
+}
+
+#[tauri::command]
+fn pause_rebuild(state: State<'_, AppState>, run_id: String) -> Result<RebuildState, String> {
+    let st = state
+        .db
+        .set_rebuild_run_status(&run_id, "paused", Some("user_paused"), Some("Paused by user."), None)?;
+    Ok(hydrate_rebuild_state(&state, st))
+}
+
+#[tauri::command]
+fn resume_rebuild(state: State<'_, AppState>, run_id: String) -> Result<RebuildState, String> {
+    let st = state
+        .db
+        .set_rebuild_run_status(&run_id, "running", None, None, None)?;
+    Ok(hydrate_rebuild_state(&state, st))
+}
+
+#[tauri::command]
+fn cancel_rebuild(state: State<'_, AppState>, run_id: String) -> Result<RebuildState, String> {
+    let st = state
+        .db
+        .set_rebuild_run_status(&run_id, "cancelled", Some("user_cancelled"), Some("Cancelled by user."), None)?;
+    Ok(hydrate_rebuild_state(&state, st))
+}
+
+#[tauri::command]
+fn update_rebuild_options(
+    state: State<'_, AppState>,
+    run_id: String,
+    patch: RebuildOptionsPatch,
+) -> Result<RebuildState, String> {
+    let st = state.db.update_rebuild_run_options(&run_id, &patch)?;
+    Ok(hydrate_rebuild_state(&state, st))
+}
+
+#[tauri::command]
+fn request_x_account_check(state: State<'_, AppState>) -> Result<RebuildState, String> {
+    state
+        .bridge
+        .account_check_requested
+        .store(true, Ordering::SeqCst);
+    let st = state.db.get_rebuild_state(None)?;
+    Ok(hydrate_rebuild_state(&state, st))
 }
 
 #[tauri::command]
@@ -957,6 +1058,14 @@ fn main() {
             request_x_caption_backfill,
             clear_x_caption_backfill_request,
             apply_x_caption_updates,
+            build_rebuild_preview,
+            start_rebuild,
+            get_rebuild_state,
+            pause_rebuild,
+            resume_rebuild,
+            cancel_rebuild,
+            update_rebuild_options,
+            request_x_account_check,
         ])
         .run(tauri::generate_context!());
 

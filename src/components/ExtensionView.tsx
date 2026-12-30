@@ -463,7 +463,7 @@ export function ExtensionView({
 
         {(() => {
           const st = missingXSummary.backfillStatus;
-          const requiredVersion = '1.0.3';
+          const requiredVersion = '1.0.4';
           const isVersionOlder = (version: string | null | undefined, minVersion: string) => {
             if (!version) return false;
             const a = version.split('.').map((n) => Number.parseInt(n, 10) || 0);
@@ -482,10 +482,10 @@ export function ExtensionView({
             linkWarning = `Local bridge is offline (port ${diagnostics.bridgePort}). Keep Memor.exe running to receive captions.`;
           } else if (!st?.lastExtensionPollAt) {
             linkWarning =
-              'Memor Sight has not checked in yet — reload Memor Sight (v1.0.3) in opera://extensions, or open the extension popup and click "Update Missing X Captions".';
+              'Memor Sight has not checked in yet — reload Memor Sight (v1.0.4) in opera://extensions, or open the extension popup and click "Update Missing X Captions".';
           } else if (!st.extensionVersion) {
             linkWarning =
-              'Older Memor Sight detected (no version header). Click "Prepare Extension Files" and reload Memor Sight (v1.0.3) in opera://extensions for automatic caption updates.';
+              'Older Memor Sight detected (no version header). Click "Prepare Extension Files" and reload Memor Sight (v1.0.4) in opera://extensions for automatic caption updates.';
           } else if (isVersionOlder(st.extensionVersion, requiredVersion)) {
             linkWarning = `Memor Sight v${st.extensionVersion} detected — reload extension to v${requiredVersion} for automatic caption updates.`;
           } else {

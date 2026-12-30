@@ -1,5 +1,7 @@
 import {
   webApplyXCaptionUpdates,
+  webBuildRebuildPreview,
+  webCancelRebuild,
   webClearXCaptionBackfillRequest,
   webDeleteActivities,
   webExportActivities,
@@ -10,16 +12,22 @@ import {
   webGetExtensionDiagnostics,
   webGetImportRuns,
   webGetMissingXCaptionSummary,
+  webGetRebuildState,
   webGetStats,
   webImportFiles,
   webImportSampleArchive,
   webMarkBackupNow,
+  webPauseRebuild,
   webQueryActivities,
+  webRequestXAccountCheck,
   webRequestXCaptionBackfill,
   webResetPreviewData,
   webRestoreFromJsonBackup,
+  webResumeRebuild,
+  webStartRebuild,
   webUpdateBridgeConfig,
   webUpdateDesktopPrefs,
+  webUpdateRebuildOptions,
 } from './lib/webDatabase';
 import type {
   ActivityFilter,
@@ -34,6 +42,10 @@ import type {
   ImportProgress,
   ImportRun,
   MissingXCaptionSummary,
+  RebuildPacingPreset,
+  RebuildPreview,
+  RebuildScope,
+  RebuildState,
   XCaptionUpdate,
 } from './types/activity';
 
@@ -156,6 +168,83 @@ export const desktopBridge = {
       return tauriInvoke<CaptionBackfillResult>('apply_x_caption_updates', { updates });
     }
     return webApplyXCaptionUpdates(updates);
+  },
+
+  async buildRebuildPreview(
+    scope: RebuildScope,
+    pacingPreset: RebuildPacingPreset,
+    ignoreRateLimitGuardrails: boolean
+  ): Promise<RebuildPreview> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<RebuildPreview>('build_rebuild_preview', {
+        scope,
+        pacingPreset,
+        ignoreRateLimitGuardrails,
+      });
+    }
+    return webBuildRebuildPreview(scope, pacingPreset, ignoreRateLimitGuardrails);
+  },
+
+  async startRebuild(
+    scope: RebuildScope,
+    destinationHandle: string,
+    pacingPreset: RebuildPacingPreset,
+    ignoreRateLimitGuardrails: boolean
+  ): Promise<RebuildState> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<RebuildState>('start_rebuild', {
+        scope,
+        destinationHandle,
+        pacingPreset,
+        ignoreRateLimitGuardrails,
+      });
+    }
+    return webStartRebuild(scope, destinationHandle, pacingPreset, ignoreRateLimitGuardrails);
+  },
+
+  async getRebuildState(runId?: string): Promise<RebuildState> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<RebuildState>('get_rebuild_state', { runId: runId ?? null });
+    }
+    return webGetRebuildState(runId);
+  },
+
+  async pauseRebuild(runId: string): Promise<RebuildState> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<RebuildState>('pause_rebuild', { runId });
+    }
+    return webPauseRebuild(runId);
+  },
+
+  async resumeRebuild(runId: string): Promise<RebuildState> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<RebuildState>('resume_rebuild', { runId });
+    }
+    return webResumeRebuild(runId);
+  },
+
+  async cancelRebuild(runId: string): Promise<RebuildState> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<RebuildState>('cancel_rebuild', { runId });
+    }
+    return webCancelRebuild(runId);
+  },
+
+  async updateRebuildOptions(
+    runId: string,
+    patch: { ignoreRateLimitGuardrails?: boolean; pacingPreset?: RebuildPacingPreset }
+  ): Promise<RebuildState> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<RebuildState>('update_rebuild_options', { runId, patch });
+    }
+    return webUpdateRebuildOptions(runId, patch);
+  },
+
+  async requestXAccountCheck(): Promise<RebuildState> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<RebuildState>('request_x_account_check');
+    }
+    return webRequestXAccountCheck();
   },
 
   async pickAndImportArchive(): Promise<ImportRun | null> {

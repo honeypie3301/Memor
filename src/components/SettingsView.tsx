@@ -187,70 +187,56 @@ export function SettingsView({
             Zero cloud storage, zero analytics, zero credential storage. All synchronization occurs strictly over 127.0.0.1.
           </p>
 
-          <div className="space-y-2.5 pt-1">
-            <label className="flex items-center gap-2.5 cursor-pointer">
-              <SharpCheckbox
-                checked={bridgeConfig.autoStartBridge}
-                ariaLabel="Start localhost sync bridge automatically on launch"
-                onChange={async (autoStartBridge) => {
-                  try {
-                    await onUpdateBridgeConfig({ autoStartBridge });
-                    setStatusMsg('Updated localhost bridge setting');
-                  } catch (err) {
-                    setStatusMsg(err instanceof Error ? err.message : String(err));
-                  }
-                }}
-              />
-              <span className="text-xs text-neutral-200">
-                Start localhost sync bridge automatically on launch
-              </span>
-            </label>
+          <div className="flex flex-col items-start gap-2.5 pt-1 text-xs text-neutral-200">
+            <SharpCheckbox
+              checked={bridgeConfig.autoStartBridge}
+              label="Start localhost sync bridge automatically on launch"
+              onChange={async (autoStartBridge) => {
+                try {
+                  await onUpdateBridgeConfig({ autoStartBridge });
+                  setStatusMsg('Updated localhost bridge setting');
+                } catch (err) {
+                  setStatusMsg(err instanceof Error ? err.message : String(err));
+                }
+              }}
+            />
 
-            <label className="flex items-center gap-2.5 cursor-pointer">
-              <SharpCheckbox
-                checked={desktopPrefs.minimizeToTray}
-                ariaLabel="Minimize to system tray when closing window"
-                onChange={async (minimizeToTray) => {
-                  try {
-                    await onUpdateDesktopPrefs({ minimizeToTray });
-                    setStatusMsg(
-                      minimizeToTray
-                        ? 'Closing the window now keeps Memor in the system tray'
-                        : 'Closing the window will exit Memor'
-                    );
-                  } catch (err) {
-                    setStatusMsg(err instanceof Error ? err.message : String(err));
-                  }
-                }}
-              />
-              <span className="text-xs text-neutral-200">
-                Minimize to system tray when closing window
-              </span>
-            </label>
+            <SharpCheckbox
+              checked={desktopPrefs.minimizeToTray}
+              label="Minimize to system tray when closing window"
+              onChange={async (minimizeToTray) => {
+                try {
+                  await onUpdateDesktopPrefs({ minimizeToTray });
+                  setStatusMsg(
+                    minimizeToTray
+                      ? 'Closing the window now keeps Memor in the system tray'
+                      : 'Closing the window will exit Memor'
+                  );
+                } catch (err) {
+                  setStatusMsg(err instanceof Error ? err.message : String(err));
+                }
+              }}
+            />
 
-            <label className="flex items-center gap-2.5 cursor-pointer">
-              <SharpCheckbox
-                checked={desktopPrefs.launchOnStartup}
-                ariaLabel="Launch Memor minimized to tray on Windows startup"
-                onChange={async (launchOnStartup) => {
-                  try {
-                    await onUpdateDesktopPrefs({ launchOnStartup });
-                    setStatusMsg(
-                      isDesktop
-                        ? launchOnStartup
-                          ? 'Enabled Windows startup auto-launch (starts minimized)'
-                          : 'Removed Windows startup auto-launch entry'
-                        : 'Saved startup preference (applies in Windows Memor.exe)'
-                    );
-                  } catch (err) {
-                    setStatusMsg(err instanceof Error ? err.message : String(err));
-                  }
-                }}
-              />
-              <span className="text-xs text-neutral-200">
-                Launch Memor on Windows startup (minimized to tray)
-              </span>
-            </label>
+            <SharpCheckbox
+              checked={desktopPrefs.launchOnStartup}
+              label="Launch Memor on Windows startup (minimized to tray)"
+              ariaLabel="Launch Memor minimized to tray on Windows startup"
+              onChange={async (launchOnStartup) => {
+                try {
+                  await onUpdateDesktopPrefs({ launchOnStartup });
+                  setStatusMsg(
+                    isDesktop
+                      ? launchOnStartup
+                        ? 'Enabled Windows startup auto-launch (starts minimized)'
+                        : 'Removed Windows startup auto-launch entry'
+                      : 'Saved startup preference (applies in Windows Memor.exe)'
+                  );
+                } catch (err) {
+                  setStatusMsg(err instanceof Error ? err.message : String(err));
+                }
+              }}
+            />
           </div>
 
           {!isDesktop && (

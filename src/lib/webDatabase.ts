@@ -10,6 +10,14 @@ import {
 } from './activityStore';
 import { parseArchiveFileEntry, parseXArchiveZipBytes } from './archiveParser';
 import { getRegisteredPlatforms } from './platforms/registry';
+import {
+  buildRebuildQueueFromEvents,
+  computeRebuildCounts,
+  computeRollingBudgetUsage,
+  DEFAULT_EXEC_MS,
+  emptyRebuildCounts,
+  estimateRebuildEta,
+} from './rebuildLogic';
 import type {
   ActivityEvent,
   ActivityFilter,
@@ -23,6 +31,14 @@ import type {
   ExtensionDiagnostics,
   ImportRun,
   MissingXCaptionSummary,
+  RebuildAccountState,
+  RebuildActionType,
+  RebuildItem,
+  RebuildPacingPreset,
+  RebuildPreview,
+  RebuildRun,
+  RebuildScope,
+  RebuildState,
   XCaptionUpdate,
 } from '../types/activity';
 
@@ -760,5 +776,212 @@ export async function webGetExtensionDiagnostics(): Promise<ExtensionDiagnostics
     warnings: [
       'Running in Web Preview mode. Start Memor.exe on Windows to run the authenticated localhost bridge (127.0.0.1).',
     ],
+  };
+}
+
+function buildVerifiedTimestampsMap(items: RebuildItem[]): Record<RebuildActionType, number[]> {
+  const map: Record<RebuildActionType, number[]> = { follow: [], bookmark: [], like: [] };
+  for (const item of items) {
+    if (item.status === 'completed' && item.verifiedAt) {
+      const ts = Date.parse(item.verifiedAt);
+      if (!Number.isNaN(ts)) {
+        map[item.actionType].push(ts);
+      }
+    }
+  }
+  return map;
+}
+
+function assembleWebRebuildState(
+  run: RebuildRun | null,
+  items: RebuildItem[],
+  account: RebuildAccountState
+): RebuildState {
+  const nowMs = Date.now();
+  const preset: RebuildPacingPreset = run?.pacingPreset || 'standard';
+  const ignoreGuardrails = run ? run.ignoreRateLimitGuardrails : false;
+  const counts = computeRebuildCounts(items);
+  const timestamps = buildVerifiedTimestampsMap(items);
+  const budget = computeRollingBudgetUsage(timestamps, nowMs, preset);
+  const remainingActionTypes = items
+    .filter((i) => i.status === 'pending' || i.status === 'attempting')
+    .map((i) => i.actionType);
+  const eta = estimateRebuildEta({
+    remainingActionTypes,
+    verifiedTimestampsByType: timestamps,
+    preset,
+    ignoreRateLimitGuardrails: ignoreGuardrails,
+    nowMs,
+    avgFollowMs: run?.avgFollowMs ?? DEFAULT_EXEC_MS.follow,
+    avgPostMs: run?.avgPostMs ?? DEFAULT_EXEC_MS.post,
+  });
+  const rebuildRequested = Boolean(run && (run.status === 'running' || run.status === 'cooling_down'));
+  return {
+    run,
+    counts,
+    items,
+    eta,
+    budget,
+    account,
+    rebuildRequested,
+    accountCheckRequested: false,
+  };
+}
+
+export async function webBuildRebuildPreview(
+  scope: RebuildScope,
+  pacingPreset: RebuildPacingPreset = 'standard',
+  ignoreRateLimitGuardrails = false
+): Promise<RebuildPreview> {
+  await ensureWebSeeded();
+  const events = await getAllFromStore<ActivityEvent>(STORE_ACTIVITIES);
+  return buildRebuildQueueFromEvents(events, scope, pacingPreset, ignoreRateLimitGuardrails, Date.now());
+}
+
+export async function webGetRebuildState(runId?: string): Promise<RebuildState> {
+  await ensureWebSeeded();
+  const [run, items, account] = await Promise.all([
+    getMeta<RebuildRun>('rebuild_run'),
+    getMeta<RebuildItem[]>('rebuild_items'),
+    getMeta<RebuildAccountState>('rebuild_account'),
+  ]);
+  const safeAccount: RebuildAccountState = account ?? {
+    handle: null,
+    checkedAt: null,
+    extensionVersion: null,
+    error: 'Web Preview cannot connect to Memor Sight. Run Memor.exe on Windows to check your signed-in X account.',
+  };
+  if (!run || (runId && run.id !== runId)) {
+    return assembleWebRebuildState(null, [], safeAccount);
+  }
+  return assembleWebRebuildState(run, Array.isArray(items) ? items : [], safeAccount);
+}
+
+export async function webStartRebuild(
+  scope: RebuildScope,
+  destinationHandle: string,
+  pacingPreset: RebuildPacingPreset,
+  ignoreRateLimitGuardrails: boolean
+): Promise<RebuildState> {
+  await ensureWebSeeded();
+  const cleanHandle = destinationHandle.trim().replace(/^@+/, '').toLowerCase();
+  if (!cleanHandle) {
+    throw new Error('Destination X handle is required.');
+  }
+  const preview = await webBuildRebuildPreview(scope, pacingPreset, ignoreRateLimitGuardrails);
+  if (preview.items.length === 0) {
+    throw new Error('No X actions match the current scope.');
+  }
+  const nowIso = new Date().toISOString();
+  const runId = `rebuild_${Date.now()}`;
+  const run: RebuildRun = {
+    id: runId,
+    status: 'running',
+    destinationHandle: cleanHandle,
+    pacingPreset,
+    ignoreRateLimitGuardrails,
+    scope,
+    pauseReason: null,
+    pauseDetail: null,
+    nextAllowedAt: null,
+    avgFollowMs: DEFAULT_EXEC_MS.follow,
+    avgPostMs: DEFAULT_EXEC_MS.post,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    completedAt: null,
+  };
+  const items: RebuildItem[] = preview.items.map((item, idx) => ({
+    ...item,
+    id: `${runId}_item_${idx + 1}`,
+    runId,
+  }));
+  await Promise.all([setMeta('rebuild_run', run), setMeta('rebuild_items', items)]);
+  return webGetRebuildState(runId);
+}
+
+export async function webPauseRebuild(runId: string): Promise<RebuildState> {
+  const current = await webGetRebuildState(runId);
+  if (!current.run) return current;
+  const updated: RebuildRun = {
+    ...current.run,
+    status: 'paused',
+    pauseReason: 'user_paused',
+    pauseDetail: 'Paused by user.',
+    nextAllowedAt: null,
+    updatedAt: new Date().toISOString(),
+  };
+  await setMeta('rebuild_run', updated);
+  return assembleWebRebuildState(updated, current.items, current.account);
+}
+
+export async function webResumeRebuild(runId: string): Promise<RebuildState> {
+  const current = await webGetRebuildState(runId);
+  if (!current.run) return current;
+  const updated: RebuildRun = {
+    ...current.run,
+    status: 'running',
+    pauseReason: null,
+    pauseDetail: null,
+    nextAllowedAt: null,
+    updatedAt: new Date().toISOString(),
+  };
+  await setMeta('rebuild_run', updated);
+  return assembleWebRebuildState(updated, current.items, current.account);
+}
+
+export async function webCancelRebuild(runId: string): Promise<RebuildState> {
+  const current = await webGetRebuildState(runId);
+  if (!current.run) return current;
+  const updated: RebuildRun = {
+    ...current.run,
+    status: 'cancelled',
+    pauseReason: 'user_cancelled',
+    pauseDetail: 'Cancelled by user.',
+    nextAllowedAt: null,
+    updatedAt: new Date().toISOString(),
+  };
+  await setMeta('rebuild_run', updated);
+  return assembleWebRebuildState(updated, current.items, current.account);
+}
+
+export async function webUpdateRebuildOptions(
+  runId: string,
+  patch: { ignoreRateLimitGuardrails?: boolean; pacingPreset?: RebuildPacingPreset }
+): Promise<RebuildState> {
+  const current = await webGetRebuildState(runId);
+  if (!current.run) return current;
+  const nextIgnore =
+    patch.ignoreRateLimitGuardrails !== undefined
+      ? patch.ignoreRateLimitGuardrails
+      : current.run.ignoreRateLimitGuardrails;
+  const nextPreset = patch.pacingPreset ?? current.run.pacingPreset;
+  const nextStatus =
+    nextIgnore && current.run.status === 'cooling_down' ? 'running' : current.run.status;
+  const updated: RebuildRun = {
+    ...current.run,
+    ignoreRateLimitGuardrails: nextIgnore,
+    pacingPreset: nextPreset,
+    status: nextStatus,
+    nextAllowedAt: nextIgnore ? null : current.run.nextAllowedAt,
+    updatedAt: new Date().toISOString(),
+  };
+  await setMeta('rebuild_run', updated);
+  return assembleWebRebuildState(updated, current.items, current.account);
+}
+
+export async function webRequestXAccountCheck(): Promise<RebuildState> {
+  const account: RebuildAccountState = {
+    handle: null,
+    checkedAt: new Date().toISOString(),
+    extensionVersion: null,
+    error: 'Web Preview cannot connect to Memor Sight. Run Memor.exe on Windows to check your signed-in X account.',
+  };
+  await setMeta('rebuild_account', account);
+  const current = await webGetRebuildState();
+  return {
+    ...current,
+    account,
+    accountCheckRequested: false,
+    counts: current.counts || emptyRebuildCounts(),
   };
 }
