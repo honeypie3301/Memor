@@ -13,6 +13,7 @@ import {
 import { ActivityView } from './components/ActivityView';
 import { ContextMenu, ContextMenuItem, ContextMenuState } from './components/ContextMenu';
 import { DashboardView, WorkspaceSection } from './components/DashboardView';
+import { DesktopRebuildReminder } from './components/DesktopRebuildReminder';
 import { ExtensionView } from './components/ExtensionView';
 import { ImportView } from './components/ImportView';
 import { LandingPage } from './components/LandingPage';
@@ -565,6 +566,10 @@ export default function App() {
             <div className="relative flex-1 min-h-0 overflow-hidden bg-[#0a0a0a]">
               <div className="pointer-events-none absolute inset-0 bg-quota-pattern opacity-45 transform-gpu" />
               <div className="relative z-10 h-full overflow-y-auto p-4 sm:p-6">
+                <DesktopRebuildReminder
+                  extensionVersion={missingXSummary.backfillStatus?.extensionVersion}
+                  onRefresh={refreshAll}
+                />
                 {section === 'dashboard' && (
                   <DashboardView
                     stats={stats}

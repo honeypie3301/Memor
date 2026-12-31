@@ -1,5 +1,5 @@
 (() => {
-  const OBSERVER_VERSION = '2026-12-30-d';
+  const OBSERVER_VERSION = '2026-12-30-e';
   const runtimeId = typeof chrome !== 'undefined' && chrome.runtime ? chrome.runtime.id || 'mock' : 'none';
   const guardKey = `${runtimeId}:${OBSERVER_VERSION}`;
   if (window.__memorSightGuard === guardKey) {
@@ -1078,7 +1078,8 @@
       readLoggedInAccount: readXLoggedInAccount,
       extractPostMetadata: extractXPostMetadata,
       extractFollowTarget: extractXFollowTarget,
-      scanLikedSelector: 'article[data-testid="tweet"] [data-testid="unlike"]',
+      scanLikedSelector:
+        '[data-testid="unlike"], [data-testid="like"], button[aria-label*="liked" i], button[aria-label*="unlike" i], [role="button"][aria-label*="liked" i], [role="button"][aria-label*="unlike" i]',
     },
     {
       id: 'bsky',
@@ -1132,7 +1133,7 @@
   const pendingTransitions = new WeakMap();
   const pendingCommentBoxes = new WeakSet();
   const recentCommentSignatures = new Map();
-  const scannedLikedPostIds = new Set();
+  const scannedCatchupKeys = new Set();
   const diagnostics = {
     tweetContainersSeen: 0,
     actionButtonsClassified: 0,
@@ -1315,7 +1316,11 @@
         preClickMeta
       );
       if (eventType === 'like' && payload.postId) {
-        scannedLikedPostIds.add(`${adapter.id}:${payload.postId}`);
+        scannedCatchupKeys.add(`${adapter.id}:like:${payload.postId}`);
+      } else if (eventType === 'bookmark' && payload.postId) {
+        scannedCatchupKeys.add(`${adapter.id}:bookmark:${payload.postId}`);
+      } else if (eventType === 'follow' && payload.targetUsername) {
+        scannedCatchupKeys.add(`${adapter.id}:follow:${payload.targetUsername.toLowerCase()}`);
       }
       sendMessageWithRetry({ type: 'XAL_RECORD_EVENT', event: payload });
       return true;
@@ -1493,53 +1498,135 @@
     watchControlTransition(control, state, adapter);
   }
 
-  function scanVisibleLikedPosts() {
-    if (typeof document.querySelectorAll !== 'function') return { found: 0 };
+  function detectXCatchupPageKind() {
     const adapter = resolvePlatformObserver();
-    if (!adapter.scanLikedSelector) return { found: 0 };
-    const unlikeBtns = document.querySelectorAll(adapter.scanLikedSelector);
-    const events = [];
-    for (const btn of unlikeBtns) {
-      const postMeta = adapter.extractPostMetadata(btn);
-      const cacheKey = `${adapter.id}:${postMeta.postId}`;
-      if (!postMeta.postId || scannedLikedPostIds.has(cacheKey)) continue;
-      scannedLikedPostIds.add(cacheKey);
-      diagnostics.confirmedTransitions++;
-      diagnostics.lastSignalAt = new Date().toISOString();
-      events.push(
-        buildEventPayload(
-          'like',
-          btn,
-          { signal: 'scan:unlike' },
-          { signal: `${adapter.id}:liked` },
-          `sync:${adapter.id}:like:post:${postMeta.postId}`
-        )
-      );
+    if (adapter.id !== 'x') return null;
+    const path = (window.location?.pathname || '').toLowerCase();
+    if (/^\/i\/bookmarks(?:$|\/)/i.test(path)) {
+      return 'bookmarks';
     }
+    const likesMatch = /^\/([a-z0-9_]{1,30})\/likes(?:$|\/)/i.exec(path);
+    if (likesMatch) {
+      const { accountUsername } = readXLoggedInAccount();
+      if (!accountUsername || accountUsername.toLowerCase() === likesMatch[1]) {
+        return 'likes';
+      }
+      return null;
+    }
+    const followingMatch = /^\/([a-z0-9_]{1,30})\/following(?:$|\/)/i.exec(path);
+    if (followingMatch) {
+      const { accountUsername } = readXLoggedInAccount();
+      if (!accountUsername || accountUsername.toLowerCase() === followingMatch[1]) {
+        return 'following';
+      }
+      return null;
+    }
+    return null;
+  }
+
+  function scanVisibleCatchupItems(options = {}) {
+    const likesOnly = Boolean(options?.likesOnly);
+    if (typeof document.querySelectorAll !== 'function') {
+      return { found: 0, likes: 0, bookmarks: 0, follows: 0, pageKind: null };
+    }
+    const adapter = resolvePlatformObserver();
+    const pageKind = adapter.id === 'x' ? detectXCatchupPageKind() : null;
+    const events = [];
+    let likes = 0;
+    let bookmarks = 0;
+    let follows = 0;
+
+    if (adapter.scanLikedSelector) {
+      const unlikeBtns = document.querySelectorAll(adapter.scanLikedSelector) || [];
+      for (const btn of unlikeBtns) {
+        if (adapter.id === 'x' && !btn.closest('article, [role="article"]')) continue;
+        const signals = readSignals(btn);
+        const state = signals ? adapter.classifyControlState(signals) : null;
+        if (state?.category !== 'like' || !state.active) continue;
+        const postMeta = adapter.extractPostMetadata(btn);
+        const cacheKey = `${adapter.id}:like:${postMeta.postId}`;
+        if (!postMeta.postId || scannedCatchupKeys.has(cacheKey)) continue;
+        scannedCatchupKeys.add(cacheKey);
+        diagnostics.confirmedTransitions++;
+        diagnostics.lastSignalAt = new Date().toISOString();
+        likes += 1;
+        events.push(
+          buildEventPayload(
+            'like',
+            btn,
+            { signal: 'scan:unlike' },
+            { signal: `${adapter.id}:liked` },
+            `sync:${adapter.id}:like:post:${postMeta.postId}`
+          )
+        );
+      }
+    }
+
+    if (!likesOnly && adapter.id === 'x') {
+      const removeBookmarkBtns =
+        document.querySelectorAll('article[data-testid="tweet"] [data-testid="removeBookmark"]') || [];
+      for (const btn of removeBookmarkBtns) {
+        const postMeta = adapter.extractPostMetadata(btn);
+        const cacheKey = `x:bookmark:${postMeta.postId}`;
+        if (!postMeta.postId || scannedCatchupKeys.has(cacheKey)) continue;
+        scannedCatchupKeys.add(cacheKey);
+        diagnostics.confirmedTransitions++;
+        diagnostics.lastSignalAt = new Date().toISOString();
+        bookmarks += 1;
+        events.push(
+          buildEventPayload(
+            'bookmark',
+            btn,
+            { signal: 'scan:removeBookmark' },
+            { signal: 'x:bookmarked' },
+            `sync:x:bookmark:post:${postMeta.postId}`
+          )
+        );
+      }
+
+      const followingBtns =
+        document.querySelectorAll(
+          '[data-testid="UserCell"] [data-testid$="-unfollow"], [data-testid="UserCell"] [data-testid="unfollow"]'
+        ) || [];
+      for (const btn of followingBtns) {
+        const target = extractXFollowTarget(btn);
+        const handleLower = (target?.targetUsername || '').trim().toLowerCase();
+        const cacheKey = `x:follow:${handleLower}`;
+        if (!handleLower || scannedCatchupKeys.has(cacheKey)) continue;
+        scannedCatchupKeys.add(cacheKey);
+        diagnostics.confirmedTransitions++;
+        diagnostics.lastSignalAt = new Date().toISOString();
+        follows += 1;
+        events.push(
+          buildEventPayload(
+            'follow',
+            btn,
+            { signal: 'scan:unfollow' },
+            { signal: 'x:following' },
+            `sync:x:follow:user:${handleLower}`
+          )
+        );
+      }
+    }
+
     if (events.length > 0) {
       sendMessageWithRetry({ type: 'XAL_RECORD_BATCH', events });
     }
-    return { found: events.length };
+    return { found: events.length, likes, bookmarks, follows, pageKind };
   }
 
-  function isOwnLikesPage() {
-    const adapter = resolvePlatformObserver();
-    if (adapter.id !== 'x') return false;
-    const path = (window.location?.pathname || '').toLowerCase();
-    const match = /^\/([a-z0-9_]{1,30})\/likes(?:$|\/)/i.exec(path);
-    if (!match) return false;
-    const { accountUsername } = readXLoggedInAccount();
-    if (!accountUsername) return true;
-    return accountUsername.toLowerCase() === match[1];
+  function scanVisibleLikedPosts() {
+    const res = scanVisibleCatchupItems({ likesOnly: true });
+    return { found: res.found };
   }
 
-  let likesScanTimer = null;
-  function scheduleLikesPageScan() {
-    if (!isOwnLikesPage()) return;
-    if (likesScanTimer) return;
-    likesScanTimer = window.setTimeout(() => {
-      likesScanTimer = null;
-      scanVisibleLikedPosts();
+  let catchupScanTimer = null;
+  function scheduleCatchupPageScan() {
+    if (!detectXCatchupPageKind()) return;
+    if (catchupScanTimer) return;
+    catchupScanTimer = window.setTimeout(() => {
+      catchupScanTimer = null;
+      scanVisibleCatchupItems();
     }, 900);
   }
 
@@ -1587,17 +1674,17 @@
 
   const onPopState = () => {
     emitDiagnosticsHello('XAL_HELLO');
-    scheduleLikesPageScan();
+    scheduleCatchupPageScan();
   };
   if (typeof window.addEventListener === 'function') {
-    window.addEventListener('scroll', scheduleLikesPageScan, { passive: true });
+    window.addEventListener('scroll', scheduleCatchupPageScan, { passive: true });
     window.addEventListener('popstate', onPopState);
   }
 
   const onVisibilityChange = () => {
     if (!document.hidden) {
       emitDiagnosticsHello('XAL_HELLO');
-      scheduleLikesPageScan();
+      scheduleCatchupPageScan();
     }
   };
   if (typeof document.addEventListener === 'function') {
@@ -1889,6 +1976,11 @@
       sendResponse(res);
       return false;
     }
+    if (message?.type === 'XAL_SCAN_CATCHUP') {
+      const res = scanVisibleCatchupItems();
+      sendResponse(res);
+      return false;
+    }
     if (message?.type === 'XAL_EXTRACT_CAPTIONS_FOR_IDS') {
       sendResponse(extractXCaptionsForIds(message.postIds));
       return false;
@@ -1926,7 +2018,7 @@
   if (typeof chrome !== 'undefined' && typeof chrome.runtime?.id === 'string') {
     window.setTimeout(() => emitDiagnosticsHello('XAL_HELLO'), 120);
   }
-  scheduleLikesPageScan();
+  scheduleCatchupPageScan();
 
   const diagIntervalId = window.setInterval(() => {
     emitDiagnosticsHello('XAL_DIAGNOSTICS');
@@ -1936,9 +2028,13 @@
     document.removeEventListener?.('pointerdown', handlePreAction, true);
     document.removeEventListener?.('click', handlePreAction, true);
     document.removeEventListener?.('keydown', onKeyDown, true);
-    window.removeEventListener?.('scroll', scheduleLikesPageScan);
+    window.removeEventListener?.('scroll', scheduleCatchupPageScan);
     window.removeEventListener?.('popstate', onPopState);
     document.removeEventListener?.('visibilitychange', onVisibilityChange);
+    if (catchupScanTimer) {
+      window.clearTimeout?.(catchupScanTimer);
+      catchupScanTimer = null;
+    }
     if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage?.removeListener) {
       chrome.runtime.onMessage.removeListener(onRuntimeMessage);
     }

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Copy, Eye, EyeOff, RefreshCw } from 'lucide-react';
-import { desktopBridge } from '../desktopBridge';
+import { desktopBridge, openExternalUrl } from '../desktopBridge';
+import { REQUIRED_EXTENSION_VERSION, isVersionOlder } from '../lib/buildInfo';
 import { getRegisteredPlatforms } from '../lib/platforms/registry';
 import type {
   BridgeConfig,
@@ -39,6 +40,7 @@ export function ExtensionView({
   const [bridgeFeedback, setBridgeFeedback] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
   const [updatingCaptions, setUpdatingCaptions] = useState(false);
   const [captionFeedback, setCaptionFeedback] = useState<string | null>(null);
+  const [catchupHandle, setCatchupHandle] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -463,18 +465,7 @@ export function ExtensionView({
 
         {(() => {
           const st = missingXSummary.backfillStatus;
-          const requiredVersion = '1.0.4';
-          const isVersionOlder = (version: string | null | undefined, minVersion: string) => {
-            if (!version) return false;
-            const a = version.split('.').map((n) => Number.parseInt(n, 10) || 0);
-            const b = minVersion.split('.').map((n) => Number.parseInt(n, 10) || 0);
-            for (let i = 0; i < Math.max(a.length, b.length); i++) {
-              const av = a[i] ?? 0;
-              const bv = b[i] ?? 0;
-              if (av !== bv) return av < bv;
-            }
-            return false;
-          };
+          const requiredVersion = REQUIRED_EXTENSION_VERSION;
 
           let linkWarning: string | null = null;
           let linkOk: string | null = null;
@@ -482,12 +473,12 @@ export function ExtensionView({
             linkWarning = `Local bridge is offline (port ${diagnostics.bridgePort}). Keep Memor.exe running to receive captions.`;
           } else if (!st?.lastExtensionPollAt) {
             linkWarning =
-              'Memor Sight has not checked in yet — reload Memor Sight (v1.0.4) in opera://extensions, or open the extension popup and click "Update Missing X Captions".';
+              `Memor Sight has not checked in yet — reload Memor Sight (v${requiredVersion}) in opera://extensions, or open the extension popup and click "Update Missing X Captions".`;
           } else if (!st.extensionVersion) {
             linkWarning =
-              'Older Memor Sight detected (no version header). Click "Prepare Extension Files" and reload Memor Sight (v1.0.4) in opera://extensions for automatic caption updates.';
+              `Older Memor Sight detected (no version header). Click "Prepare Extension Files" and reload Memor Sight (v${requiredVersion}) in opera://extensions for automatic caption updates.`;
           } else if (isVersionOlder(st.extensionVersion, requiredVersion)) {
-            linkWarning = `Memor Sight v${st.extensionVersion} detected — reload extension to v${requiredVersion} for automatic caption updates.`;
+            linkWarning = `Memor Sight v${st.extensionVersion} detected — reload extension to v${requiredVersion} for automatic caption updates and rebuild defaults.`;
           } else {
             linkOk = `Memor Sight v${st.extensionVersion} connected · Last check-in ${new Date(st.lastExtensionPollAt).toLocaleTimeString()}`;
           }
@@ -537,6 +528,61 @@ export function ExtensionView({
             {captionFeedback}
           </div>
         )}
+      </section>
+
+      <section className="border border-neutral-800 bg-black p-4 space-y-3">
+        <div>
+          <h3 className="text-xs font-medium text-neutral-200">Phone Catch-Up Scanner (X)</h3>
+          <p className="mt-1 text-xs text-neutral-400">
+            Open and scroll your own Likes, Bookmarks, or Following pages in your desktop browser with Memor Sight v{REQUIRED_EXTENSION_VERSION}+ enabled to automatically capture actions tapped on your phone. Repeat scans are deduplicated safely using stable{' '}
+            <code className="font-mono text-neutral-300">sync:x:...</code> keys.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            value={catchupHandle}
+            spellCheck={false}
+            aria-label="Your X handle for catch-up links"
+            placeholder="@yourhandle"
+            onChange={(e) => setCatchupHandle(e.target.value)}
+            className="h-8 px-2.5 w-44 border border-neutral-800 bg-black font-mono text-[11px] text-white placeholder:text-neutral-600 focus:border-neutral-500 focus:outline-none"
+          />
+          {(() => {
+            const clean = catchupHandle.trim().replace(/^@+/, '');
+            const likesUrl = clean ? `https://x.com/${clean}/likes` : 'https://x.com/home';
+            const followingUrl = clean ? `https://x.com/${clean}/following` : 'https://x.com/home';
+            return (
+              <>
+                <button
+                  type="button"
+                  disabled={!clean}
+                  title={clean ? likesUrl : 'Enter your X @handle first'}
+                  onClick={() => void openExternalUrl(likesUrl)}
+                  className="h-8 px-3 border border-neutral-700 bg-black text-xs text-neutral-200 hover:border-white hover:text-white disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                >
+                  Open Likes
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void openExternalUrl('https://x.com/i/bookmarks')}
+                  className="h-8 px-3 border border-neutral-700 bg-black text-xs text-neutral-200 hover:border-white hover:text-white cursor-pointer whitespace-nowrap"
+                >
+                  Open Bookmarks
+                </button>
+                <button
+                  type="button"
+                  disabled={!clean}
+                  title={clean ? followingUrl : 'Enter your X @handle first'}
+                  onClick={() => void openExternalUrl(followingUrl)}
+                  className="h-8 px-3 border border-neutral-700 bg-black text-xs text-neutral-200 hover:border-white hover:text-white disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                >
+                  Open Following
+                </button>
+              </>
+            );
+          })()}
+        </div>
       </section>
 
       <section className="border border-neutral-800 bg-black">

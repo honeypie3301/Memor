@@ -21,7 +21,7 @@ async function refreshStatus() {
   const status = await chrome.runtime.sendMessage({ type: 'XAL_GET_STATUS' });
   if (!status) return;
 
-  const version = status.extensionVersion || '1.0.5';
+  const version = status.extensionVersion || '1.0.6';
   browserTag.textContent = `${status.browser || 'chromium'} · v${version}`;
   statusVal.textContent =
     status.lastSyncStatus === 'connected'
@@ -80,16 +80,22 @@ scanBtn.addEventListener('click', async () => {
     const res = await chrome.runtime.sendMessage({ type: 'XAL_SCAN_ACTIVE_TAB' });
     await refreshStatus();
     if (res?.ok) {
-      noticeBox.textContent =
-        res.found > 0
-          ? `Captured ${res.found} visible liked post(s) and synced.`
-          : 'No uncaptured liked items visible on active tab.';
+      if (res.found > 0) {
+        const parts = [];
+        if (res.likes > 0) parts.push(`${res.likes} like(s)`);
+        if (res.bookmarks > 0) parts.push(`${res.bookmarks} bookmark(s)`);
+        if (res.follows > 0) parts.push(`${res.follows} follow(s)`);
+        const detail = parts.length > 0 ? parts.join(', ') : `${res.found} item(s)`;
+        noticeBox.textContent = `Captured ${detail} and synced.`;
+      } else {
+        noticeBox.textContent = 'No uncaptured likes, bookmarks, or follows visible on active tab.';
+      }
     } else if (res?.error) {
       noticeBox.textContent = res.error;
     }
   } finally {
     scanBtn.disabled = false;
-    scanBtn.textContent = 'Scan Open Likes';
+    scanBtn.textContent = 'Scan Open Page (Catch-Up)';
   }
 });
 

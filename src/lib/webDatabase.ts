@@ -969,6 +969,95 @@ export async function webUpdateRebuildOptions(
   return assembleWebRebuildState(updated, current.items, current.account);
 }
 
+export async function webRetryRebuildItem(runId: string, itemId: string): Promise<RebuildState> {
+  const current = await webGetRebuildState(runId);
+  if (!current.run) return current;
+  const nowIso = new Date().toISOString();
+  let found = false;
+  const nextItems = current.items.map((item) => {
+    if (item.id !== itemId) return item;
+    found = true;
+    return {
+      ...item,
+      status: 'pending' as const,
+      attemptCount: 0,
+      lastError: null,
+      verifiedAt: null,
+      updatedAt: nowIso,
+    };
+  });
+  if (!found) {
+    throw new Error('Rebuild item not found.');
+  }
+  const reopen = current.run.status === 'completed';
+  const nextRun: RebuildRun = {
+    ...current.run,
+    status: reopen ? 'paused' : current.run.status,
+    pauseReason: reopen ? 'user_paused' : current.run.pauseReason,
+    pauseDetail: reopen ? 'Item queued for retry; click Resume.' : current.run.pauseDetail,
+    updatedAt: nowIso,
+  };
+  await Promise.all([setMeta('rebuild_run', nextRun), setMeta('rebuild_items', nextItems)]);
+  return assembleWebRebuildState(nextRun, nextItems, current.account);
+}
+
+export async function webSkipRebuildItem(runId: string, itemId: string): Promise<RebuildState> {
+  const current = await webGetRebuildState(runId);
+  if (!current.run) return current;
+  const nowIso = new Date().toISOString();
+  let found = false;
+  const nextItems = current.items.map((item) => {
+    if (item.id !== itemId) return item;
+    found = true;
+    return {
+      ...item,
+      status: 'skipped' as const,
+      lastError: 'Skipped manually by user.',
+      updatedAt: nowIso,
+    };
+  });
+  if (!found) {
+    throw new Error('Rebuild item not found.');
+  }
+  const nextRun: RebuildRun = { ...current.run, updatedAt: nowIso };
+  await Promise.all([setMeta('rebuild_run', nextRun), setMeta('rebuild_items', nextItems)]);
+  return assembleWebRebuildState(nextRun, nextItems, current.account);
+}
+
+export async function webRetryFailedRebuildItems(runId: string): Promise<RebuildState> {
+  const current = await webGetRebuildState(runId);
+  if (!current.run) return current;
+  const nowIso = new Date().toISOString();
+  let changed = 0;
+  const nextItems = current.items.map((item) => {
+    if (item.status !== 'failed') return item;
+    changed += 1;
+    return {
+      ...item,
+      status: 'pending' as const,
+      attemptCount: 0,
+      lastError: null,
+      verifiedAt: null,
+      updatedAt: nowIso,
+    };
+  });
+  if (changed === 0) return current;
+  const reopen = current.run.status === 'completed';
+  const replaceMaxRetry = current.run.status === 'paused' && current.run.pauseReason === 'max_retries';
+  const nextRun: RebuildRun = {
+    ...current.run,
+    status: reopen ? 'paused' : current.run.status,
+    pauseReason: reopen || replaceMaxRetry ? 'user_paused' : current.run.pauseReason,
+    pauseDetail:
+      reopen || replaceMaxRetry
+        ? `Queued ${changed} failed item(s) for retry; click Resume.`
+        : current.run.pauseDetail,
+    updatedAt: nowIso,
+  };
+  await Promise.all([setMeta('rebuild_run', nextRun), setMeta('rebuild_items', nextItems)]);
+  return assembleWebRebuildState(nextRun, nextItems, current.account);
+}
+
 export async function webRequestXAccountCheck(): Promise<RebuildState> {
   const account: RebuildAccountState = {
     handle: null,

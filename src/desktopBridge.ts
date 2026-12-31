@@ -24,6 +24,9 @@ import {
   webResetPreviewData,
   webRestoreFromJsonBackup,
   webResumeRebuild,
+  webRetryFailedRebuildItems,
+  webRetryRebuildItem,
+  webSkipRebuildItem,
   webStartRebuild,
   webUpdateBridgeConfig,
   webUpdateDesktopPrefs,
@@ -238,6 +241,27 @@ export const desktopBridge = {
       return tauriInvoke<RebuildState>('update_rebuild_options', { runId, patch });
     }
     return webUpdateRebuildOptions(runId, patch);
+  },
+
+  async retryRebuildItem(runId: string, itemId: string): Promise<RebuildState> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<RebuildState>('retry_rebuild_item', { runId, itemId });
+    }
+    return webRetryRebuildItem(runId, itemId);
+  },
+
+  async skipRebuildItem(runId: string, itemId: string): Promise<RebuildState> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<RebuildState>('skip_rebuild_item', { runId, itemId });
+    }
+    return webSkipRebuildItem(runId, itemId);
+  },
+
+  async retryFailedRebuildItems(runId: string): Promise<RebuildState> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<RebuildState>('retry_failed_rebuild_items', { runId });
+    }
+    return webRetryFailedRebuildItems(runId);
   },
 
   async requestXAccountCheck(): Promise<RebuildState> {

@@ -216,6 +216,35 @@ fn update_rebuild_options(
 }
 
 #[tauri::command]
+fn retry_rebuild_item(
+    state: State<'_, AppState>,
+    run_id: String,
+    item_id: String,
+) -> Result<RebuildState, String> {
+    let st = state.db.retry_rebuild_item(&run_id, &item_id)?;
+    Ok(hydrate_rebuild_state(&state, st))
+}
+
+#[tauri::command]
+fn skip_rebuild_item(
+    state: State<'_, AppState>,
+    run_id: String,
+    item_id: String,
+) -> Result<RebuildState, String> {
+    let st = state.db.skip_rebuild_item(&run_id, &item_id)?;
+    Ok(hydrate_rebuild_state(&state, st))
+}
+
+#[tauri::command]
+fn retry_failed_rebuild_items(
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<RebuildState, String> {
+    let st = state.db.retry_failed_rebuild_items(&run_id)?;
+    Ok(hydrate_rebuild_state(&state, st))
+}
+
+#[tauri::command]
 fn request_x_account_check(state: State<'_, AppState>) -> Result<RebuildState, String> {
     state
         .bridge
@@ -1065,6 +1094,9 @@ fn main() {
             resume_rebuild,
             cancel_rebuild,
             update_rebuild_options,
+            retry_rebuild_item,
+            skip_rebuild_item,
+            retry_failed_rebuild_items,
             request_x_account_check,
         ])
         .run(tauri::generate_context!());

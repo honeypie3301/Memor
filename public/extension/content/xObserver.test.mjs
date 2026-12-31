@@ -531,4 +531,136 @@ test('xObserver.js answers XAL_EXTRACT_CAPTIONS_FOR_IDS and XAL_EXTRACT_CAPTION_
   assert.equal(fallbackResp.found.postText, 'Caption from title');
 });
 
+test('xObserver.js answers XAL_SCAN_CATCHUP for likes, bookmarks, and following with dedupe', () => {
+  const source = fs.readFileSync(observerPath, 'utf8');
+  let runtimeListener = null;
+  const sentMessages = [];
 
+  class MockElement {
+    constructor(attrs = {}, textContent = '') {
+      this.attrs = { ...attrs };
+      this.textContent = textContent;
+      this._queryMap = new Map();
+      this._closestMap = new Map();
+    }
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+    }
+    closest(selector) {
+      if (this._closestMap.has(selector)) return this._closestMap.get(selector);
+      const wanted = String(selector).split(',').map((s) => s.trim()).filter(Boolean);
+      for (const [key, val] of this._closestMap.entries()) {
+        const keyParts = String(key).split(',').map((s) => s.trim());
+        if (wanted.some((w) => keyParts.includes(w))) return val;
+      }
+      return null;
+    }
+    querySelector(selector) {
+      const val = this._queryMap.get(selector);
+      if (Array.isArray(val)) return val[0] ?? null;
+      return val ?? null;
+    }
+    querySelectorAll(selector) {
+      const val = this._queryMap.get(selector);
+      if (Array.isArray(val)) return val;
+      return val ? [val] : [];
+    }
+  }
+
+  const likedArticle = new MockElement({ 'data-testid': 'tweet' });
+  likedArticle._queryMap.set('a[href*="/status/"]', [new MockElement({ href: '/alice/status/30001' })]);
+  likedArticle._queryMap.set('[data-testid="tweetText"]', [new MockElement({}, 'Liked from phone')]);
+  const unlikeBtn = new MockElement({ 'data-testid': 'like', 'aria-pressed': 'true' });
+  unlikeBtn._closestMap.set('[role="article"]', likedArticle);
+  const inactiveBtn = new MockElement({ 'data-testid': 'like', 'aria-pressed': 'false' });
+
+  const bookmarkedArticle = new MockElement({ 'data-testid': 'tweet' });
+  bookmarkedArticle._queryMap.set('a[href*="/status/"]', [new MockElement({ href: '/bob/status/30002' })]);
+  bookmarkedArticle._queryMap.set('[data-testid="tweetText"]', [new MockElement({}, 'Bookmarked on phone')]);
+  inactiveBtn._closestMap.set('[role="article"]', bookmarkedArticle);
+  const removeBookmarkBtn = new MockElement({ 'data-testid': 'removeBookmark', 'aria-label': 'Bookmarked' });
+  removeBookmarkBtn._closestMap.set('article[data-testid="tweet"], article', bookmarkedArticle);
+
+  const userCell = new MockElement({ 'data-testid': 'UserCell' }, 'Carol @carol_dev');
+  userCell._queryMap.set('a[href^="/"] span', new MockElement({}, 'Carol'));
+  const unfollowBtn = new MockElement({ 'data-testid': '12345-unfollow', 'aria-label': 'Following @carol_dev' });
+  unfollowBtn._closestMap.set('[data-testid="UserCell"]', userCell);
+
+  const sandbox = {
+    Element: MockElement,
+    MutationObserver: class { observe() {} disconnect() {} },
+    navigator: { userAgent: 'Mozilla/5.0 Chrome/128.0.0.0' },
+    window: {
+      location: { hostname: 'x.com', pathname: '/i/bookmarks', href: 'https://x.com/i/bookmarks', origin: 'https://x.com' },
+      setTimeout: () => 1,
+      clearTimeout() {},
+      setInterval: () => 1,
+    },
+    document: {
+      title: 'Bookmarks / X',
+      addEventListener() {},
+      querySelector() {
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-testid="unlike"], [data-testid="like"], button[aria-label*="liked" i], button[aria-label*="unlike" i], [role="button"][aria-label*="liked" i], [role="button"][aria-label*="unlike" i]') return [inactiveBtn, unlikeBtn];
+        if (sel === 'article[data-testid="tweet"] [data-testid="removeBookmark"]') return [removeBookmarkBtn];
+        if (sel === '[data-testid="UserCell"] [data-testid$="-unfollow"], [data-testid="UserCell"] [data-testid="unfollow"]') {
+          return [unfollowBtn];
+        }
+        return [];
+      },
+    },
+    chrome: {
+      runtime: {
+        id: 'test-ext',
+        onMessage: {
+          addListener(fn) {
+            runtimeListener = fn;
+          },
+          removeListener() {},
+        },
+        sendMessage(msg) {
+          sentMessages.push(msg);
+          return Promise.resolve({ ok: true });
+        },
+      },
+    },
+    crypto: globalThis.crypto,
+    Date,
+    Math,
+    WeakMap,
+    WeakSet,
+    Map,
+    Set,
+    JSON,
+  };
+
+  vm.runInNewContext(source, sandbox);
+
+  let firstResp = null;
+  runtimeListener({ type: 'XAL_SCAN_CATCHUP' }, {}, (res) => {
+    firstResp = res;
+  });
+  assert.equal(firstResp.found, 3);
+  assert.equal(firstResp.likes, 1);
+  assert.equal(firstResp.bookmarks, 1);
+  assert.equal(firstResp.follows, 1);
+  assert.equal(firstResp.pageKind, 'bookmarks');
+
+  assert.equal(sentMessages.length, 1);
+  assert.equal(sentMessages[0].type, 'XAL_RECORD_BATCH');
+  const keys = Array.from(sentMessages[0].events, (e) => e.dedupeKey);
+  assert.deepEqual(keys, [
+    'sync:x:like:post:30001',
+    'sync:x:bookmark:post:30002',
+    'sync:x:follow:user:carol_dev',
+  ]);
+
+  let secondResp = null;
+  runtimeListener({ type: 'XAL_SCAN_CATCHUP' }, {}, (res) => {
+    secondResp = res;
+  });
+  assert.equal(secondResp.found, 0);
+  assert.equal(sentMessages.length, 1);
+});

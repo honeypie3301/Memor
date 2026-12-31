@@ -701,6 +701,7 @@ export function ActivityView({
         </div>
 
         <SharpSelect
+          size="md"
           ariaLabel="Filter by activity type"
           value={filter.eventType}
           options={TYPE_OPTIONS}
@@ -708,6 +709,7 @@ export function ActivityView({
         />
 
         <SharpSelect
+          size="md"
           ariaLabel="Filter by source origin"
           value={filter.sourceOrigin}
           options={ORIGIN_OPTIONS}
@@ -727,6 +729,7 @@ export function ActivityView({
         />
 
         <SharpSelect
+          size="md"
           ariaLabel="Sort order"
           value={filter.sortOrder}
           options={SORT_OPTIONS}

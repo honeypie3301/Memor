@@ -26,7 +26,7 @@ export function createRebuildCoordinator({
   waitFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   nowFn = () => Date.now(),
   rng = Math.random,
-  getExtensionVersion = () => '1.0.5',
+  getExtensionVersion = () => '1.0.6',
   waitForTabComplete,
   sendTabMessage,
   ensureObserverInjected = async () => {},

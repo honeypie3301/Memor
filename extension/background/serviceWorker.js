@@ -31,7 +31,7 @@ let resyncRequested = false;
 let backfillInFlight = false;
 
 function getExtensionVersion() {
-  return chrome.runtime.getManifest?.()?.version || '1.0.5';
+  return chrome.runtime.getManifest?.()?.version || '1.0.6';
 }
 
 async function readStagedDefaults() {
@@ -819,7 +819,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       });
       const tab = tabs?.[0];
       if (!tab?.id || !isSupportedPlatformUrl(tab.url)) {
-        sendResponse({ ok: false, error: 'Open an X, Bluesky, or YouTube tab first to scan visible liked items.' });
+        sendResponse({
+          ok: false,
+          error: 'Open an X Likes, Bookmarks, Following, Bluesky, or YouTube tab first to run catch-up scan.',
+        });
         return;
       }
       if (chrome.scripting?.executeScript) {
@@ -830,11 +833,22 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           })
           .catch(() => {});
       }
-      const scanRes = await chrome.tabs.sendMessage(tab.id, { type: 'XAL_SCAN_LIKES' }).catch(() => null);
+      const scanRes = await chrome.tabs.sendMessage(tab.id, { type: 'XAL_SCAN_CATCHUP' }).catch(() => null);
+      if (typeof scanRes?.found !== 'number') {
+        sendResponse({
+          ok: false,
+          error: 'The page scanner did not respond. Refresh the page and try again.',
+        });
+        return;
+      }
       const syncResult = await runSyncCycle();
       sendResponse({
         ok: true,
         found: scanRes?.found ?? 0,
+        likes: scanRes?.likes ?? 0,
+        bookmarks: scanRes?.bookmarks ?? 0,
+        follows: scanRes?.follows ?? 0,
+        pageKind: scanRes?.pageKind ?? null,
         syncResult,
       });
     })();

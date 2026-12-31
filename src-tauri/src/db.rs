@@ -1391,6 +1391,98 @@ impl Database {
         self.get_rebuild_state(Some(run_id))
     }
 
+    pub fn retry_rebuild_item(&self, run_id: &str, item_id: &str) -> Result<RebuildState, String> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let changed = conn
+                .execute(
+                    "UPDATE rebuild_items
+                     SET status = 'pending',
+                         attempt_count = 0,
+                         last_error = NULL,
+                         verified_at = NULL,
+                         updated_at = ?1
+                     WHERE run_id = ?2 AND id = ?3",
+                    params![&now, run_id, item_id],
+                )
+                .map_err(|e| format!("Failed retrying rebuild item: {e}"))?;
+            if changed == 0 {
+                return Err("Rebuild item not found.".to_string());
+            }
+            conn.execute(
+                "UPDATE rebuild_runs
+                 SET status = CASE WHEN status = 'completed' THEN 'paused' ELSE status END,
+                     pause_reason = CASE WHEN status = 'completed' THEN 'user_paused' ELSE pause_reason END,
+                     pause_detail = CASE WHEN status = 'completed' THEN 'Item queued for retry; click Resume.' ELSE pause_detail END,
+                     updated_at = ?1
+                 WHERE id = ?2",
+                params![&now, run_id],
+            )
+            .map_err(|e| format!("Failed updating rebuild run for retry: {e}"))?;
+        }
+        self.get_rebuild_state(Some(run_id))
+    }
+
+    pub fn skip_rebuild_item(&self, run_id: &str, item_id: &str) -> Result<RebuildState, String> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let changed = conn
+                .execute(
+                    "UPDATE rebuild_items
+                     SET status = 'skipped',
+                         last_error = 'Skipped manually by user.',
+                         updated_at = ?1
+                     WHERE run_id = ?2 AND id = ?3",
+                    params![&now, run_id, item_id],
+                )
+                .map_err(|e| format!("Failed skipping rebuild item: {e}"))?;
+            if changed == 0 {
+                return Err("Rebuild item not found.".to_string());
+            }
+            conn.execute(
+                "UPDATE rebuild_runs SET updated_at = ?1 WHERE id = ?2",
+                params![&now, run_id],
+            )
+            .map_err(|e| format!("Failed updating rebuild run timestamp: {e}"))?;
+        }
+        self.get_rebuild_state(Some(run_id))
+    }
+
+    pub fn retry_failed_rebuild_items(&self, run_id: &str) -> Result<RebuildState, String> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let changed = conn
+                .execute(
+                    "UPDATE rebuild_items
+                     SET status = 'pending',
+                         attempt_count = 0,
+                         last_error = NULL,
+                         verified_at = NULL,
+                         updated_at = ?1
+                     WHERE run_id = ?2 AND status = 'failed'",
+                    params![&now, run_id],
+                )
+                .map_err(|e| format!("Failed retrying failed rebuild items: {e}"))?;
+            if changed > 0 {
+                let detail = format!("Queued {changed} failed item(s) for retry; click Resume.");
+                conn.execute(
+                    "UPDATE rebuild_runs
+                     SET status = CASE WHEN status = 'completed' THEN 'paused' ELSE status END,
+                         pause_reason = CASE WHEN status IN ('completed', 'paused') AND pause_reason = 'max_retries' THEN 'user_paused' ELSE pause_reason END,
+                         pause_detail = CASE WHEN status = 'completed' OR (status = 'paused' AND pause_reason = 'max_retries') THEN ?1 ELSE pause_detail END,
+                         updated_at = ?2
+                     WHERE id = ?3",
+                    params![&detail, &now, run_id],
+                )
+                .map_err(|e| format!("Failed updating rebuild run for batch retry: {e}"))?;
+            }
+        }
+        self.get_rebuild_state(Some(run_id))
+    }
+
     pub fn get_next_rebuild_item(
         &self,
         account_check_requested: bool,
