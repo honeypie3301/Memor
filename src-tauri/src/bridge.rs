@@ -457,8 +457,9 @@ fn run_bridge_loop(
                 let ext_ver = parse_query_string(query, "v");
                 bridge.record_extension_heartbeat(ext_ver.as_deref());
                 if let Some(reported_pending) = parse_query_i64(query, "pendingCount") {
-                    let _ = db.update_pending_count(reported_pending, None, None);
-                    let _ = app.emit("activities_updated", true);
+                    if db.update_pending_count_checked(reported_pending, None, None).unwrap_or(false) {
+                        let _ = app.emit("activities_updated", true);
+                    }
                 }
                 let (last_sync, _, _, pending, _, _) = db
                     .read_sync_state()
@@ -656,12 +657,16 @@ fn run_bridge_loop(
                 match serde_json::from_str::<QueueStatusPayload>(&body) {
                     Ok(payload) => {
                         let count = payload.pending_count.max(0);
-                        let _ = db.update_pending_count(
-                            count,
-                            payload.browser.as_deref(),
-                            payload.extension_id.as_deref(),
-                        );
-                        let _ = app.emit("activities_updated", true);
+                        if db
+                            .update_pending_count_checked(
+                                count,
+                                payload.browser.as_deref(),
+                                payload.extension_id.as_deref(),
+                            )
+                            .unwrap_or(false)
+                        {
+                            let _ = app.emit("activities_updated", true);
+                        }
                         json_response(
                             200,
                             &serde_json::json!({ "ok": true, "pendingCount": count }).to_string(),

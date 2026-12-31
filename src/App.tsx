@@ -34,6 +34,7 @@ import type {
   BridgeConfig,
   BrowserInfo,
   DatabaseInfo,
+  DeduplicateResult,
   DesktopPrefs,
   ExtensionDiagnostics,
   ImportProgress,
@@ -41,6 +42,40 @@ import type {
   MissingXCaptionSummary,
 } from './types/activity';
 import { downloadWindowsBuilder } from './windowsLauncher';
+
+function areActivitiesEqual(a: ActivityEvent[], b: ActivityEvent[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.eventType !== y.eventType ||
+      x.sourceOrigin !== y.sourceOrigin ||
+      x.postText !== y.postText ||
+      x.postAuthorHandle !== y.postAuthorHandle ||
+      x.targetUsername !== y.targetUsername ||
+      x.activityAt !== y.activityAt ||
+      x.capturedAt !== y.capturedAt ||
+      x.rawMeta !== y.rawMeta
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areActivityPagesEqual(a: ActivityPage, b: ActivityPage): boolean {
+  if (a === b) return true;
+  return (
+    a.totalCount === b.totalCount &&
+    a.page === b.page &&
+    a.pageSize === b.pageSize &&
+    a.totalPages === b.totalPages &&
+    areActivitiesEqual(a.items, b.items)
+  );
+}
 
 const PREFS_KEY = 'xal_ui_prefs_v1';
 
@@ -269,6 +304,11 @@ export default function App() {
     savePrefs(section, filter.sortOrder, compactSidebar, viewOptions);
   }, [section, filter.sortOrder, compactSidebar, viewOptions]);
 
+  const hasLoadedActivitiesRef = useRef(false);
+  const activityRequestSeqRef = useRef(0);
+  const refreshInFlightRef = useRef(false);
+  const queuedRefreshRef = useRef(false);
+
   const refreshAll = useCallback(async () => {
     const [nextStats, recentPage, runs, detected, cfg, diag, db, dPrefs, missingX] =
       await Promise.all([
@@ -283,7 +323,9 @@ export default function App() {
         desktopBridge.getMissingXCaptionSummary(),
       ]);
     setStats(nextStats);
-    setRecentActivities(recentPage.items);
+    setRecentActivities((prev) =>
+      areActivitiesEqual(prev, recentPage.items) ? prev : recentPage.items
+    );
     setImportRuns(runs);
     setBrowsers(detected);
     setBridgeConfig(cfg);
@@ -294,12 +336,20 @@ export default function App() {
   }, []);
 
   const refreshActivities = useCallback(async (activeFilter: ActivityFilter) => {
-    setActivityLoading(true);
+    const seq = ++activityRequestSeqRef.current;
+    const isInitialLoad = !hasLoadedActivitiesRef.current;
+    if (isInitialLoad) {
+      setActivityLoading(true);
+    }
     try {
       const page = await desktopBridge.queryActivities(activeFilter);
-      setActivityPage(page);
+      if (seq !== activityRequestSeqRef.current) return;
+      hasLoadedActivitiesRef.current = true;
+      setActivityPage((prev) => (areActivityPagesEqual(prev, page) ? prev : page));
     } finally {
-      setActivityLoading(false);
+      if (isInitialLoad && seq === activityRequestSeqRef.current) {
+        setActivityLoading(false);
+      }
     }
   }, []);
 
@@ -322,6 +372,21 @@ export default function App() {
     if (!isDesktop) return;
     let unlistenProgress = () => {};
     let unlistenUpdated = () => {};
+    const runCoalescedUpdate = async () => {
+      if (refreshInFlightRef.current) {
+        queuedRefreshRef.current = true;
+        return;
+      }
+      refreshInFlightRef.current = true;
+      try {
+        do {
+          queuedRefreshRef.current = false;
+          await Promise.all([refreshAll(), refreshActivities(filterRef.current)]);
+        } while (queuedRefreshRef.current);
+      } finally {
+        refreshInFlightRef.current = false;
+      }
+    };
     void desktopBridge
       .onImportProgress((p) => {
         setImportProgress(p);
@@ -332,8 +397,7 @@ export default function App() {
     void desktopBridge
       .onActivitiesUpdated(() => {
         setImportProgress(null);
-        void refreshAll();
-        void refreshActivities(filterRef.current);
+        void runCoalescedUpdate();
       })
       .then((fn) => {
         unlistenUpdated = fn;
@@ -361,6 +425,12 @@ export default function App() {
   const handleDeleteIds = async (ids: string[]) => {
     await desktopBridge.deleteActivities(ids);
     await Promise.all([refreshAll(), refreshActivities(filter)]);
+  };
+
+  const handleDeduplicateActivities = async (): Promise<DeduplicateResult> => {
+    const res = await desktopBridge.deduplicateActivities();
+    await Promise.all([refreshAll(), refreshActivities(filter)]);
+    return res;
   };
 
   const handleExportFiltered = async (format: 'json' | 'csv') => {
@@ -586,6 +656,7 @@ export default function App() {
                     onFilterChange={setFilter}
                     onViewOptionsChange={setViewOptions}
                     onDeleteIds={handleDeleteIds}
+                    onDeduplicate={handleDeduplicateActivities}
                     onExport={handleExportFiltered}
                     onOpenContextMenu={openContextMenu}
                   />
@@ -622,6 +693,7 @@ export default function App() {
                     onRefresh={async () => {
                       await Promise.all([refreshAll(), refreshActivities(filter)]);
                     }}
+                    onDeduplicate={handleDeduplicateActivities}
                     onUpdateBridgeConfig={handleUpdateBridgeConfig}
                     onUpdateDesktopPrefs={handleUpdateDesktopPrefs}
                     onExportAll={handleExportAll}

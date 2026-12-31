@@ -273,6 +273,17 @@ pub struct CaptionBackfillResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DeduplicateResult {
+    pub scanned_rows: i64,
+    pub duplicate_groups: i64,
+    pub deleted_count: i64,
+    pub enriched_count: i64,
+    pub remaining_rows: i64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RebuildScope {
     pub include_follows: bool,
     pub include_bookmarks: bool,

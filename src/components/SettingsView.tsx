@@ -2,13 +2,14 @@ import { useRef, useState } from 'react';
 import { desktopBridge } from '../desktopBridge';
 import { downloadWindowsBuilder } from '../windowsLauncher';
 import { SharpCheckbox } from './SharpCheckbox';
-import type { BridgeConfig, DatabaseInfo, DesktopPrefs } from '../types/activity';
+import type { BridgeConfig, DatabaseInfo, DeduplicateResult, DesktopPrefs } from '../types/activity';
 
 interface SettingsViewProps {
   dbInfo: DatabaseInfo;
   bridgeConfig: BridgeConfig;
   desktopPrefs: DesktopPrefs;
   onRefresh: () => Promise<void>;
+  onDeduplicate: () => Promise<DeduplicateResult>;
   onUpdateBridgeConfig: (partial: Partial<BridgeConfig>) => Promise<void>;
   onUpdateDesktopPrefs: (partial: Partial<DesktopPrefs>) => Promise<void>;
   onExportAll: (format: 'json' | 'csv') => Promise<void>;
@@ -25,12 +26,14 @@ export function SettingsView({
   bridgeConfig,
   desktopPrefs,
   onRefresh,
+  onDeduplicate,
   onUpdateBridgeConfig,
   onUpdateDesktopPrefs,
   onExportAll,
 }: SettingsViewProps) {
   const restoreInputRef = useRef<HTMLInputElement>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [deduping, setDeduping] = useState(false);
   const isDesktop = desktopBridge.isDesktop();
 
   const handleIntegrity = async () => {
@@ -126,6 +129,28 @@ export function SettingsView({
               className="h-8 px-2.5 border border-neutral-800 bg-black text-xs text-neutral-200 hover:border-neutral-500 hover:text-white cursor-pointer"
             >
               Integrity Check
+            </button>
+            <button
+              type="button"
+              disabled={deduping}
+              onClick={async () => {
+                setDeduping(true);
+                try {
+                  const res = await onDeduplicate();
+                  setStatusMsg(
+                    res.deletedCount > 0
+                      ? `Removed ${res.deletedCount.toLocaleString()} duplicate${res.deletedCount === 1 ? '' : 's'} across ${res.scannedRows.toLocaleString()} records in ${res.elapsedMs} ms`
+                      : `No duplicates found across ${res.scannedRows.toLocaleString()} records (${res.elapsedMs} ms)`
+                  );
+                } catch (err) {
+                  setStatusMsg(err instanceof Error ? err.message : String(err));
+                } finally {
+                  setDeduping(false);
+                }
+              }}
+              className="h-8 px-2.5 border border-neutral-800 bg-black text-xs text-neutral-200 hover:border-neutral-500 hover:text-white disabled:opacity-50 cursor-pointer"
+            >
+              {deduping ? 'Removing Duplicates...' : 'Remove Duplicates'}
             </button>
             <button
               type="button"

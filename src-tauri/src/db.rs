@@ -1,9 +1,9 @@
 use crate::models::{
     ActivityEvent, ActivityFilter, ActivityPage, ActivityStats, CaptionBackfillResult,
-    CaptionBackfillStatus, DatabaseInfo, ImportProgress, ImportRun, MissingXCaptionSummary,
-    MissingXPostTarget, RebuildAccountState, RebuildActionBudgets, RebuildBudgetUsage,
-    RebuildBudgetWindow, RebuildCheckpointPayload, RebuildCounts, RebuildEta, RebuildItem,
-    RebuildNextResponse, RebuildOptionsPatch, RebuildPreview, RebuildRun, RebuildScope,
+    CaptionBackfillStatus, DatabaseInfo, DeduplicateResult, ImportProgress, ImportRun,
+    MissingXCaptionSummary, MissingXPostTarget, RebuildAccountState, RebuildActionBudgets,
+    RebuildBudgetUsage, RebuildBudgetWindow, RebuildCheckpointPayload, RebuildCounts, RebuildEta,
+    RebuildItem, RebuildNextResponse, RebuildOptionsPatch, RebuildPreview, RebuildRun, RebuildScope,
     RebuildState, RebuildVerifiedTimestamps, XCaptionUpdate,
 };
 use chrono::Utc;
@@ -215,11 +215,104 @@ impl Database {
                 )
                 .map_err(|e| format!("Enrich prepare failed: {e}"))?;
 
+            let mut enrich_by_id_stmt = tx
+                .prepare_cached(
+                    "UPDATE activities
+                     SET post_text = COALESCE(NULLIF(post_text, ''), ?1),
+                         post_author_handle = COALESCE(NULLIF(post_author_handle, ''), ?2),
+                         account_username = COALESCE(NULLIF(account_username, ''), ?3),
+                         raw_meta = COALESCE(raw_meta, ?4)
+                     WHERE id = ?5
+                       AND (post_text IS NULL OR post_text = '' OR post_author_handle IS NULL OR post_author_handle = '' OR account_username IS NULL OR account_username = '' OR raw_meta IS NULL)",
+                )
+                .map_err(|e| format!("Enrich-by-id prepare failed: {e}"))?;
+
+            let mut latest_post_state_stmt = tx
+                .prepare_cached(
+                    "SELECT id, event_type
+                     FROM activities
+                     WHERE LOWER(COALESCE(platform, 'x')) = ?1
+                       AND post_id = ?2
+                       AND event_type IN (?3, ?4)
+                     ORDER BY COALESCE(activity_at, captured_at) DESC, rowid DESC
+                     LIMIT 1",
+                )
+                .map_err(|e| format!("Latest post state prepare failed: {e}"))?;
+
+            let mut latest_follow_state_stmt = tx
+                .prepare_cached(
+                    "SELECT id, event_type
+                     FROM activities
+                     WHERE LOWER(COALESCE(platform, 'x')) = ?1
+                       AND LOWER(COALESCE(target_username, '')) = ?2
+                       AND event_type IN ('follow', 'unfollow')
+                     ORDER BY COALESCE(activity_at, captured_at) DESC, rowid DESC
+                     LIMIT 1",
+                )
+                .map_err(|e| format!("Latest follow state prepare failed: {e}"))?;
+
             for ev in events {
                 if !is_valid_event_type(&ev.event_type) || !is_valid_origin(&ev.source_origin) {
                     continue;
                 }
                 let normalized_platform = normalize_platform(&ev.platform);
+
+                if ev.dedupe_key.starts_with("sync:") {
+                    let existing_match: Option<(String, String)> = match ev.event_type.as_str() {
+                        "like" | "bookmark" => {
+                            if let Some(pid) = ev.post_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                let opp = if ev.event_type == "like" { "unlike" } else { "unbookmark" };
+                                latest_post_state_stmt
+                                    .query_row(
+                                        params![normalized_platform, pid, ev.event_type, opp],
+                                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                                    )
+                                    .ok()
+                            } else {
+                                None
+                            }
+                        }
+                        "follow" => {
+                            if let Some(uname) = ev
+                                .target_username
+                                .as_deref()
+                                .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+                                .filter(|s| !s.is_empty())
+                            {
+                                latest_follow_state_stmt
+                                    .query_row(
+                                        params![normalized_platform, uname],
+                                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                                    )
+                                    .ok()
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+
+                    if let Some((existing_id, existing_type)) = existing_match {
+                        if existing_type == ev.event_type {
+                            if ev.post_text.is_some()
+                                || ev.post_author_handle.is_some()
+                                || ev.account_username.is_some()
+                                || ev.raw_meta.is_some()
+                            {
+                                let _ = enrich_by_id_stmt.execute(params![
+                                    ev.post_text,
+                                    ev.post_author_handle,
+                                    ev.account_username,
+                                    ev.raw_meta,
+                                    existing_id,
+                                ]);
+                            }
+                            duplicate_ids.push(ev.id.clone());
+                            continue;
+                        }
+                    }
+                }
+
                 let changed = stmt
                     .execute(params![
                         ev.id,
@@ -296,17 +389,31 @@ impl Database {
         browser: Option<&str>,
         extension_id: Option<&str>,
     ) -> Result<(), String> {
+        let _ = self.update_pending_count_checked(pending_count, browser, extension_id)?;
+        Ok(())
+    }
+
+    pub fn update_pending_count_checked(
+        &self,
+        pending_count: i64,
+        browser: Option<&str>,
+        extension_id: Option<&str>,
+    ) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let next_pending = pending_count.max(0);
+        let prev_pending: i64 = conn
+            .query_row("SELECT pending_count FROM sync_state WHERE id = 1", [], |r| r.get(0))
+            .unwrap_or(-1);
         conn.execute(
             "UPDATE sync_state
              SET pending_count = ?1,
                  last_browser = COALESCE(?2, last_browser),
                  last_extension_id = COALESCE(?3, last_extension_id)
              WHERE id = 1",
-            params![pending_count.max(0), browser, extension_id],
+            params![next_pending, browser, extension_id],
         )
         .map_err(|e| format!("Failed updating pending_count: {e}"))?;
-        Ok(())
+        Ok(prev_pending != next_pending)
     }
 
     pub fn update_diagnostics(&self, diagnostics_json: &str) -> Result<(), String> {
@@ -495,6 +602,265 @@ impl Database {
         }
         tx.commit().map_err(|e| format!("Commit failed: {e}"))?;
         Ok(deleted)
+    }
+
+    pub fn deduplicate_all_activities(&self) -> Result<DeduplicateResult, String> {
+        let started = std::time::Instant::now();
+        let mut conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Deduplicate tx start failed: {e}"))?;
+
+        let mut undo_max_ts: HashMap<String, i64> = HashMap::new();
+        {
+            let mut undo_stmt = tx
+                .prepare(
+                    "SELECT platform, event_type, post_id, post_url, post_author_handle,
+                            target_username, target_url, COALESCE(activity_at, captured_at)
+                     FROM activities
+                     WHERE event_type IN ('unlike', 'unbookmark', 'unfollow', 'undislike')",
+                )
+                .map_err(|e| format!("Undo scan prepare failed: {e}"))?;
+            let undo_rows = undo_stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, String>(7)?,
+                    ))
+                })
+                .map_err(|e| format!("Undo scan failed: {e}"))?;
+
+            for row in undo_rows {
+                let (platform, event_type, post_id, post_url, post_author_handle, target_username, target_url, ts_str) =
+                    row.map_err(|e| format!("Undo row decode failed: {e}"))?;
+                let pos_type = match event_type.as_str() {
+                    "unlike" => "like",
+                    "unbookmark" => "bookmark",
+                    "unfollow" => "follow",
+                    "undislike" => "dislike",
+                    _ => continue,
+                };
+                let key = build_canonical_dedupe_key(
+                    "",
+                    &platform,
+                    pos_type,
+                    post_id.as_deref(),
+                    post_url.as_deref(),
+                    post_author_handle.as_deref(),
+                    None,
+                    target_username.as_deref(),
+                    target_url.as_deref(),
+                );
+                if key.starts_with("id:") {
+                    continue;
+                }
+                let ts_ms = parse_rfc3339_millis(&ts_str);
+                undo_max_ts
+                    .entry(key)
+                    .and_modify(|prev| {
+                        if ts_ms > *prev {
+                            *prev = ts_ms;
+                        }
+                    })
+                    .or_insert(ts_ms);
+            }
+        }
+
+        let mut scanned_rows: i64 = 0;
+        let mut survivors: HashMap<String, DedupeSurvivor> = HashMap::new();
+        let mut delete_rowids: Vec<i64> = Vec::new();
+        let mut duplicate_groups: i64 = 0;
+
+        {
+            let mut scan_stmt = tx
+                .prepare(
+                    "SELECT rowid, id, platform, event_type, source_origin,
+                            account_username, account_display_name,
+                            post_id, post_url, post_text, post_author_handle, post_author_name,
+                            target_username, target_display_name, target_url,
+                            activity_at, captured_at, source_browser, dedupe_key, raw_meta
+                     FROM activities",
+                )
+                .map_err(|e| format!("Deduplicate scan prepare failed: {e}"))?;
+
+            let rows = scan_stmt
+                .query_map([], |r| {
+                    Ok(DedupeSurvivor {
+                        rowid: r.get(0)?,
+                        id: r.get(1)?,
+                        platform: r.get(2)?,
+                        event_type: r.get(3)?,
+                        source_origin: r.get(4)?,
+                        account_username: r.get(5)?,
+                        account_display_name: r.get(6)?,
+                        post_id: r.get(7)?,
+                        post_url: r.get(8)?,
+                        post_text: r.get(9)?,
+                        post_author_handle: r.get(10)?,
+                        post_author_name: r.get(11)?,
+                        target_username: r.get(12)?,
+                        target_display_name: r.get(13)?,
+                        target_url: r.get(14)?,
+                        activity_at: r.get(15)?,
+                        captured_at: r.get(16)?,
+                        source_browser: r.get(17)?,
+                        dedupe_key: r.get(18)?,
+                        raw_meta: r.get(19)?,
+                        has_activity_at: false,
+                        origin_rank: 0,
+                        effective_ts_ms: 0,
+                        richness_score: 0,
+                        dirty: false,
+                        dup_count: 0,
+                    })
+                })
+                .map_err(|e| format!("Deduplicate scan failed: {e}"))?;
+
+            for row_res in rows {
+                let mut cand = row_res.map_err(|e| format!("Deduplicate decode failed: {e}"))?;
+                scanned_rows += 1;
+                cand.finalize_scores();
+
+                let key = build_canonical_dedupe_key(
+                    &cand.id,
+                    &cand.platform,
+                    &cand.event_type,
+                    cand.post_id.as_deref(),
+                    cand.post_url.as_deref(),
+                    cand.post_author_handle.as_deref(),
+                    cand.post_text.as_deref(),
+                    cand.target_username.as_deref(),
+                    cand.target_url.as_deref(),
+                );
+
+                match survivors.get_mut(&key) {
+                    None => {
+                        survivors.insert(key, cand);
+                    }
+                    Some(existing) => {
+                        if existing.dup_count == 0 {
+                            duplicate_groups += 1;
+                        }
+                        let latest_undo = undo_max_ts.get(&key).copied();
+                        if is_better_dedupe_survivor(&cand, existing, latest_undo) {
+                            let prev_dup_count = existing.dup_count;
+                            let prev_rowid = existing.rowid;
+                            merge_dedupe_metadata(&mut cand, existing);
+                            cand.dup_count = prev_dup_count + 1;
+                            delete_rowids.push(prev_rowid);
+                            *existing = cand;
+                        } else {
+                            merge_dedupe_metadata(existing, &cand);
+                            existing.dup_count += 1;
+                            delete_rowids.push(cand.rowid);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut enriched_count: i64 = 0;
+        {
+            let mut update_stmt = tx
+                .prepare_cached(
+                    "UPDATE activities
+                     SET account_username = ?1,
+                         account_display_name = ?2,
+                         post_url = ?3,
+                         post_text = ?4,
+                         post_author_handle = ?5,
+                         post_author_name = ?6,
+                         target_username = ?7,
+                         target_display_name = ?8,
+                         target_url = ?9,
+                         activity_at = ?10,
+                         source_browser = ?11,
+                         raw_meta = ?12
+                     WHERE rowid = ?13",
+                )
+                .map_err(|e| format!("Prepare survivor enrich failed: {e}"))?;
+
+            for surv in survivors.values() {
+                if !surv.dirty {
+                    continue;
+                }
+                update_stmt
+                    .execute(params![
+                        surv.account_username,
+                        surv.account_display_name,
+                        surv.post_url,
+                        surv.post_text,
+                        surv.post_author_handle,
+                        surv.post_author_name,
+                        surv.target_username,
+                        surv.target_display_name,
+                        surv.target_url,
+                        surv.activity_at,
+                        surv.source_browser,
+                        surv.raw_meta,
+                        surv.rowid,
+                    ])
+                    .map_err(|e| format!("Survivor enrich update failed: {e}"))?;
+                enriched_count += 1;
+            }
+        }
+
+        let deleted_count = delete_rowids.len() as i64;
+        if !delete_rowids.is_empty() {
+            if delete_rowids.len() <= 500 {
+                let mut del_stmt = tx
+                    .prepare_cached("DELETE FROM activities WHERE rowid = ?1")
+                    .map_err(|e| format!("Prepare duplicate delete failed: {e}"))?;
+                for rid in &delete_rowids {
+                    del_stmt
+                        .execute(params![rid])
+                        .map_err(|e| format!("Duplicate delete failed: {e}"))?;
+                }
+            } else {
+                tx.execute_batch(
+                    "DROP TABLE IF EXISTS _memor_dedupe_del;
+                     CREATE TEMP TABLE _memor_dedupe_del (rid INTEGER PRIMARY KEY);",
+                )
+                .map_err(|e| format!("Create temp dedupe table failed: {e}"))?;
+                {
+                    let mut ins_stmt = tx
+                        .prepare_cached("INSERT OR IGNORE INTO _memor_dedupe_del (rid) VALUES (?1)")
+                        .map_err(|e| format!("Prepare temp dedupe insert failed: {e}"))?;
+                    for rid in &delete_rowids {
+                        ins_stmt
+                            .execute(params![rid])
+                            .map_err(|e| format!("Temp dedupe insert failed: {e}"))?;
+                    }
+                }
+                tx.execute_batch(
+                    "DELETE FROM activities WHERE rowid IN (SELECT rid FROM _memor_dedupe_del);
+                     DROP TABLE _memor_dedupe_del;",
+                )
+                .map_err(|e| format!("Bulk duplicate delete failed: {e}"))?;
+            }
+        }
+
+        let remaining_rows: i64 = tx
+            .query_row("SELECT COUNT(*) FROM activities", [], |r| r.get(0))
+            .unwrap_or((scanned_rows - deleted_count).max(0));
+
+        tx.commit()
+            .map_err(|e| format!("Deduplicate commit failed: {e}"))?;
+
+        Ok(DeduplicateResult {
+            scanned_rows,
+            duplicate_groups,
+            deleted_count,
+            enriched_count,
+            remaining_rows,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
     }
 
     pub fn get_import_runs(&self) -> Result<Vec<ImportRun>, String> {
@@ -2974,4 +3340,293 @@ pub fn is_missing_or_placeholder_x_caption(text: Option<&str>) -> bool {
 
     false
 }
+
+struct DedupeSurvivor {
+    rowid: i64,
+    id: String,
+    platform: String,
+    event_type: String,
+    source_origin: String,
+    account_username: Option<String>,
+    account_display_name: Option<String>,
+    post_id: Option<String>,
+    post_url: Option<String>,
+    post_text: Option<String>,
+    post_author_handle: Option<String>,
+    post_author_name: Option<String>,
+    target_username: Option<String>,
+    target_display_name: Option<String>,
+    target_url: Option<String>,
+    activity_at: Option<String>,
+    captured_at: String,
+    source_browser: Option<String>,
+    dedupe_key: String,
+    raw_meta: Option<String>,
+    has_activity_at: bool,
+    origin_rank: u8,
+    effective_ts_ms: i64,
+    richness_score: u8,
+    dirty: bool,
+    dup_count: i64,
+}
+
+impl DedupeSurvivor {
+    fn finalize_scores(&mut self) {
+        self.has_activity_at = self
+            .activity_at
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+
+        self.origin_rank = if self.source_origin == "live_extension" {
+            if self.dedupe_key.starts_with("live:") {
+                3
+            } else {
+                2
+            }
+        } else {
+            1
+        };
+
+        let ts_str = self
+            .activity_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(self.captured_at.as_str());
+        self.effective_ts_ms = parse_rfc3339_millis(ts_str);
+
+        let norm_plat = normalize_platform(&self.platform);
+        let mut score: u8 = 0;
+        if !is_missing_caption_for_platform(&norm_plat, self.post_text.as_deref()) {
+            score += 3;
+        }
+        if self
+            .post_author_handle
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            score += 2;
+        }
+        if self
+            .post_url
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            score += 1;
+        }
+        if self
+            .account_username
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            score += 1;
+        }
+        if self.raw_meta.is_some() {
+            score += 1;
+        }
+        self.richness_score = score;
+    }
+}
+
+fn parse_rfc3339_millis(ts: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(ts.trim())
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or(i64::MAX)
+}
+
+fn is_missing_caption_for_platform(platform: &str, text: Option<&str>) -> bool {
+    if platform == "x" {
+        is_missing_or_placeholder_x_caption(text)
+    } else {
+        text.map(|s| s.trim().is_empty()).unwrap_or(true)
+    }
+}
+
+fn extract_target_handle_for_dedupe(
+    platform: &str,
+    target_username: Option<&str>,
+    target_url: Option<&str>,
+) -> Option<String> {
+    if let Some(u) = target_username
+        .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(u);
+    }
+    let url = target_url?.trim();
+    if url.is_empty() {
+        return None;
+    }
+    if platform == "x" {
+        if let Some(h) = extract_handle_from_url(url) {
+            return Some(h.to_ascii_lowercase());
+        }
+    }
+    let without_query = url.split(['?', '#']).next().unwrap_or(url).trim_end_matches('/');
+    let seg = without_query.rsplit('/').next()?.trim().trim_start_matches('@').to_ascii_lowercase();
+    if seg.is_empty() {
+        None
+    } else {
+        Some(seg)
+    }
+}
+
+fn normalize_generic_post_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_hash = trimmed.split('#').next().unwrap_or(trimmed).trim_end_matches('/');
+    if without_hash.is_empty() {
+        None
+    } else {
+        Some(without_hash.to_ascii_lowercase())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_canonical_dedupe_key(
+    id: &str,
+    platform: &str,
+    event_type: &str,
+    post_id: Option<&str>,
+    post_url: Option<&str>,
+    post_author_handle: Option<&str>,
+    post_text: Option<&str>,
+    target_username: Option<&str>,
+    target_url: Option<&str>,
+) -> String {
+    let raw_plat = normalize_platform(platform);
+    let norm_platform = if raw_plat == "twitter" {
+        "x".to_string()
+    } else {
+        raw_plat
+    };
+    let norm_event = event_type.trim().to_ascii_lowercase();
+
+    if norm_event == "follow" || norm_event == "unfollow" {
+        if let Some(handle) =
+            extract_target_handle_for_dedupe(&norm_platform, target_username, target_url)
+        {
+            return format!("{norm_platform}|{norm_event}|user:{handle}");
+        }
+        if let Some(url) = target_url.and_then(normalize_generic_post_url) {
+            return format!("{norm_platform}|{norm_event}|url:{url}");
+        }
+        return format!("id:{id}");
+    }
+
+    let post_key = if norm_platform == "x" {
+        clean_numeric_post_id(post_id)
+            .or_else(|| post_url.and_then(extract_post_id))
+            .map(|pid| format!("post:{pid}"))
+            .or_else(|| {
+                post_id
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .map(|pid| format!("post:{pid}"))
+            })
+            .or_else(|| {
+                normalize_x_backfill_url(None, post_url, post_author_handle)
+                    .map(|u| format!("url:{}", u.to_ascii_lowercase()))
+            })
+    } else {
+        post_id
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .map(|pid| format!("post:{pid}"))
+            .or_else(|| post_url.and_then(normalize_generic_post_url).map(|u| format!("url:{u}")))
+    };
+
+    if norm_event == "comment" {
+        let norm_text = post_text
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase())
+            .unwrap_or_default();
+        if let Some(pk) = post_key {
+            if !norm_text.is_empty() && !is_missing_caption_for_platform(&norm_platform, Some(&norm_text)) {
+                return format!("{norm_platform}|comment|{pk}|{norm_text}");
+            }
+        }
+        return format!("id:{id}");
+    }
+
+    match post_key {
+        Some(pk) => format!("{norm_platform}|{norm_event}|{pk}"),
+        None => format!("id:{id}"),
+    }
+}
+
+fn is_better_dedupe_survivor(
+    cand: &DedupeSurvivor,
+    existing: &DedupeSurvivor,
+    latest_undo_ts: Option<i64>,
+) -> bool {
+    if cand.has_activity_at != existing.has_activity_at {
+        return cand.has_activity_at;
+    }
+    if cand.origin_rank != existing.origin_rank {
+        return cand.origin_rank > existing.origin_rank;
+    }
+    if cand.effective_ts_ms != existing.effective_ts_ms {
+        let min_ts = cand.effective_ts_ms.min(existing.effective_ts_ms);
+        let max_ts = cand.effective_ts_ms.max(existing.effective_ts_ms);
+        let has_intervening_undo = latest_undo_ts
+            .map(|u| u > min_ts && u <= max_ts)
+            .unwrap_or(false);
+        return if has_intervening_undo {
+            cand.effective_ts_ms > existing.effective_ts_ms
+        } else {
+            cand.effective_ts_ms < existing.effective_ts_ms
+        };
+    }
+    if cand.richness_score != existing.richness_score {
+        return cand.richness_score > existing.richness_score;
+    }
+    cand.rowid < existing.rowid
+}
+
+fn coalesce_opt_str(dst: &mut Option<String>, src: Option<&String>) -> bool {
+    let dst_empty = dst.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true);
+    if dst_empty {
+        if let Some(val) = src {
+            if !val.trim().is_empty() {
+                *dst = Some(val.clone());
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn merge_dedupe_metadata(winner: &mut DedupeSurvivor, donor: &DedupeSurvivor) {
+    let norm_plat = normalize_platform(&winner.platform);
+    let mut changed = false;
+
+    if is_missing_caption_for_platform(&norm_plat, winner.post_text.as_deref())
+        && !is_missing_caption_for_platform(&norm_plat, donor.post_text.as_deref())
+    {
+        winner.post_text = donor.post_text.clone();
+        changed = true;
+    }
+
+    changed |= coalesce_opt_str(&mut winner.account_username, donor.account_username.as_ref());
+    changed |= coalesce_opt_str(&mut winner.account_display_name, donor.account_display_name.as_ref());
+    changed |= coalesce_opt_str(&mut winner.post_url, donor.post_url.as_ref());
+    changed |= coalesce_opt_str(&mut winner.post_author_handle, donor.post_author_handle.as_ref());
+    changed |= coalesce_opt_str(&mut winner.post_author_name, donor.post_author_name.as_ref());
+    changed |= coalesce_opt_str(&mut winner.target_username, donor.target_username.as_ref());
+    changed |= coalesce_opt_str(&mut winner.target_display_name, donor.target_display_name.as_ref());
+    changed |= coalesce_opt_str(&mut winner.target_url, donor.target_url.as_ref());
+    changed |= coalesce_opt_str(&mut winner.activity_at, donor.activity_at.as_ref());
+    changed |= coalesce_opt_str(&mut winner.source_browser, donor.source_browser.as_ref());
+    changed |= coalesce_opt_str(&mut winner.raw_meta, donor.raw_meta.as_ref());
+
+    if changed {
+        winner.dirty = true;
+    }
+}
+
 

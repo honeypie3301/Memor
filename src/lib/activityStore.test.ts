@@ -4,6 +4,7 @@ import {
   applyXCaptionUpdatesInMemory,
   computeActivityStats,
   deduplicateActivities,
+  deduplicateDatabaseRecords,
   extractMissingXCaptionSummary,
   filterAndPaginateActivities,
   getActivityDisplayText,
@@ -397,5 +398,142 @@ test('missing X caption detection, target grouping, and in-place updates preserv
     applied.updatedEvents.some((ev) => ev.id === 'x_valid_1'),
     false
   );
+});
+
+test('deduplicateDatabaseRecords collapses cross-source duplicates, enriches survivor, and respects intervening undos', () => {
+  const records: ActivityEvent[] = [
+    // Duplicate X like: archive (no timestamp, has caption) + live (Dec 30) + sync catch-up (Dec 31, missing caption)
+    {
+      ...sampleEvents[0],
+      id: 'dup_arch',
+      sourceOrigin: 'archive_import',
+      postId: '2108959708371394995',
+      postUrl: 'https://twitter.com/eSM1LE_/status/2108959708371394995/photo/1',
+      postText: 'Medusa wip',
+      postAuthorHandle: 'eSM1LE_',
+      activityAt: null,
+      capturedAt: '2026-12-31T13:00:00.000Z',
+      dedupeKey: 'archive:like:post:2108959708371394995',
+    },
+    {
+      ...sampleEvents[0],
+      id: 'dup_sync',
+      sourceOrigin: 'live_extension',
+      postId: '2108959708371394995',
+      postUrl: 'https://x.com/eSM1LE_/status/2108959708371394995',
+      postText: null,
+      postAuthorHandle: 'eSM1LE_',
+      activityAt: '2026-12-31T12:56:00.000Z',
+      capturedAt: '2026-12-31T12:56:01.000Z',
+      dedupeKey: 'sync:x:like:post:2108959708371394995',
+    },
+    {
+      ...sampleEvents[0],
+      id: 'dup_live_early',
+      sourceOrigin: 'live_extension',
+      postId: '2108959708371394995',
+      postUrl: 'https://x.com/eSM1LE_/status/2108959708371394995',
+      postText: null,
+      postAuthorHandle: null,
+      activityAt: '2026-12-30T23:19:00.000Z',
+      capturedAt: '2026-12-30T23:19:01.000Z',
+      dedupeKey: 'live:x:like:2108959708371394995:2026-12-30T23:19:00.000Z',
+    },
+    // Follow duplicates with handle casing and URL-only form
+    {
+      ...sampleEvents[2],
+      id: 'follow_1',
+      targetUsername: '@AliceDev',
+      targetUrl: 'https://x.com/AliceDev',
+      activityAt: '2026-12-30T10:00:00.000Z',
+      capturedAt: '2026-12-30T10:00:01.000Z',
+      dedupeKey: 'live:x:follow:alicedev:1',
+    },
+    {
+      ...sampleEvents[2],
+      id: 'follow_2',
+      targetUsername: null,
+      targetUrl: 'https://x.com/alicedev',
+      activityAt: '2026-12-31T10:00:00.000Z',
+      capturedAt: '2026-12-31T10:00:01.000Z',
+      dedupeKey: 'sync:x:follow:user:alicedev',
+    },
+    // Like -> Unlike -> Re-like should keep the post-unlike like timestamp
+    {
+      ...sampleEvents[0],
+      id: 'relike_early',
+      postId: '777777',
+      postUrl: 'https://x.com/dev/status/777777',
+      activityAt: '2026-12-28T10:00:00.000Z',
+      capturedAt: '2026-12-28T10:00:01.000Z',
+      dedupeKey: 'live:x:like:777777:1',
+    },
+    {
+      ...sampleEvents[0],
+      id: 'relike_unlike',
+      eventType: 'unlike',
+      postId: '777777',
+      postUrl: 'https://x.com/dev/status/777777',
+      activityAt: '2026-12-29T10:00:00.000Z',
+      capturedAt: '2026-12-29T10:00:01.000Z',
+      dedupeKey: 'live:x:unlike:777777:2',
+    },
+    {
+      ...sampleEvents[0],
+      id: 'relike_late',
+      postId: '777777',
+      postUrl: 'https://x.com/dev/status/777777',
+      activityAt: '2026-12-30T10:00:00.000Z',
+      capturedAt: '2026-12-30T10:00:01.000Z',
+      dedupeKey: 'live:x:like:777777:3',
+    },
+    // Distinct YouTube comments stay separate, identical duplicate collapses
+    {
+      ...sampleEvents[0],
+      id: 'yt_c1',
+      platform: 'youtube',
+      eventType: 'comment',
+      postId: 'abc123',
+      postText: 'First comment',
+      dedupeKey: 'live:youtube:comment:abc123:1',
+    },
+    {
+      ...sampleEvents[0],
+      id: 'yt_c2',
+      platform: 'youtube',
+      eventType: 'comment',
+      postId: 'abc123',
+      postText: 'Second different comment',
+      dedupeKey: 'live:youtube:comment:abc123:2',
+    },
+    {
+      ...sampleEvents[0],
+      id: 'yt_c1_dup',
+      platform: 'youtube',
+      eventType: 'comment',
+      postId: 'abc123',
+      postText: 'First   comment',
+      activityAt: '2026-12-31T10:00:00.000Z',
+      dedupeKey: 'live:youtube:comment:abc123:3',
+    },
+  ];
+
+  const out = deduplicateDatabaseRecords(records);
+  assert.equal(out.result.scannedRows, 11);
+  assert.equal(out.result.duplicateGroups, 4);
+  assert.equal(out.result.deletedCount, 5);
+  assert.equal(out.result.remainingRows, 6);
+
+  const keptIds = new Set(out.kept.map((e) => e.id));
+  assert.equal(keptIds.has('dup_live_early'), true);
+  assert.equal(keptIds.has('follow_1'), true);
+  assert.equal(keptIds.has('relike_late'), true);
+  assert.equal(keptIds.has('relike_unlike'), true);
+  assert.equal(keptIds.has('yt_c1'), true);
+  assert.equal(keptIds.has('yt_c2'), true);
+
+  const medusa = out.kept.find((e) => e.id === 'dup_live_early')!;
+  assert.equal(medusa.postText, 'Medusa wip');
+  assert.equal(medusa.postAuthorHandle, 'eSM1LE_');
 });
 

@@ -3,6 +3,7 @@ import {
   applyXCaptionUpdatesInMemory,
   computeActivityStats,
   deduplicateActivities,
+  deduplicateDatabaseRecords,
   extractMissingXCaptionSummary,
   filterAndPaginateActivities,
   serializeActivitiesToCsv,
@@ -27,6 +28,7 @@ import type {
   BrowserInfo,
   CaptionBackfillResult,
   DatabaseInfo,
+  DeduplicateResult,
   DesktopPrefs,
   ExtensionDiagnostics,
   ImportRun,
@@ -368,6 +370,28 @@ export async function webDeleteActivities(ids: string[]): Promise<number> {
     tx.oncomplete = () => resolve(ids.length);
     tx.onerror = () => reject(tx.error);
   });
+}
+
+export async function webDeduplicateAllActivities(): Promise<DeduplicateResult> {
+  await ensureWebSeeded();
+  const events = await getAllFromStore<ActivityEvent>(STORE_ACTIVITIES);
+  const { enriched, deletedIds, result } = deduplicateDatabaseRecords(events);
+  if (deletedIds.length > 0 || enriched.length > 0) {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_ACTIVITIES, 'readwrite');
+      const store = tx.objectStore(STORE_ACTIVITIES);
+      for (const ev of enriched) {
+        store.put(ev);
+      }
+      for (const id of deletedIds) {
+        store.delete(id);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+  return result;
 }
 
 export async function webGetMissingXCaptionSummary(): Promise<MissingXCaptionSummary> {

@@ -214,6 +214,15 @@ export interface CaptionBackfillResult {
   uniquePostsCount: number;
 }
 
+export interface DeduplicateResult {
+  scannedRows: number;
+  duplicateGroups: number;
+  deletedCount: number;
+  enrichedCount: number;
+  remainingRows: number;
+  elapsedMs: number;
+}
+
 export type RebuildActionType = 'follow' | 'bookmark' | 'like';
 export type RebuildPacingPreset = 'standard' | 'new_account';
 export type RebuildRunStatus =

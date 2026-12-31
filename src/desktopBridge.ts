@@ -3,6 +3,7 @@ import {
   webBuildRebuildPreview,
   webCancelRebuild,
   webClearXCaptionBackfillRequest,
+  webDeduplicateAllActivities,
   webDeleteActivities,
   webExportActivities,
   webGetBridgeConfig,
@@ -40,6 +41,7 @@ import type {
   BrowserInfo,
   CaptionBackfillResult,
   DatabaseInfo,
+  DeduplicateResult,
   DesktopPrefs,
   ExtensionDiagnostics,
   ImportProgress,
@@ -142,6 +144,13 @@ export const desktopBridge = {
       return tauriInvoke<number>('delete_activities', { ids });
     }
     return webDeleteActivities(ids);
+  },
+
+  async deduplicateActivities(): Promise<DeduplicateResult> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<DeduplicateResult>('deduplicate_activities');
+    }
+    return webDeduplicateAllActivities();
   },
 
   async getMissingXCaptionSummary(): Promise<MissingXCaptionSummary> {

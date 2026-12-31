@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
+  CopyCheck,
   Download,
   LayoutGrid,
   Rows3,
@@ -18,6 +19,7 @@ import type {
   ActivityLayoutMode,
   ActivityPage,
   ActivityViewOptions,
+  DeduplicateResult,
 } from '../types/activity';
 import { ContextMenuItem } from './ContextMenu';
 import { SharpCheckbox } from './SharpCheckbox';
@@ -31,6 +33,7 @@ interface ActivityViewProps {
   onFilterChange: (next: ActivityFilter) => void;
   onViewOptionsChange: (next: ActivityViewOptions) => void;
   onDeleteIds: (ids: string[]) => Promise<void>;
+  onDeduplicate: () => Promise<DeduplicateResult>;
   onExport: (format: 'json' | 'csv') => Promise<void>;
   onOpenContextMenu: (x: number, y: number, items: ContextMenuItem[]) => void;
 }
@@ -499,12 +502,14 @@ export function ActivityView({
   onFilterChange,
   onViewOptionsChange,
   onDeleteIds,
+  onDeduplicate,
   onExport,
   onOpenContextMenu,
 }: ActivityViewProps) {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
+  const [deduping, setDeduping] = useState(false);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -521,6 +526,15 @@ export function ActivityView({
   useEffect(() => {
     setSelectedIds([]);
   }, [pageData.page, filter.platform, filter.eventType, filter.sourceOrigin, filter.search, filter.username]);
+
+  useEffect(() => {
+    const idSet = new Set(pageData.items.map((item) => item.id));
+    setSelectedIds((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter((id) => idSet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [pageData.items]);
 
   const onOpenContextMenuRef = useRef(onOpenContextMenu);
   onOpenContextMenuRef.current = onOpenContextMenu;
@@ -661,6 +675,29 @@ export function ActivityView({
               <span>Delete ({selectedIds.length})</span>
             </button>
           )}
+          <button
+            type="button"
+            disabled={deduping}
+            onClick={async () => {
+              setDeduping(true);
+              try {
+                const res = await onDeduplicate();
+                setNotice(
+                  res.deletedCount > 0
+                    ? `Removed ${res.deletedCount.toLocaleString()} duplicate${res.deletedCount === 1 ? '' : 's'} (${res.scannedRows.toLocaleString()} scanned in ${res.elapsedMs} ms)`
+                    : `No duplicates found (${res.scannedRows.toLocaleString()} scanned in ${res.elapsedMs} ms)`
+                );
+              } catch (err) {
+                setNotice(err instanceof Error ? err.message : String(err));
+              } finally {
+                setDeduping(false);
+              }
+            }}
+            className="h-8 px-2.5 border border-neutral-800 bg-black text-xs text-neutral-200 hover:border-neutral-500 hover:text-white disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+          >
+            <CopyCheck className="w-3.5 h-3.5" strokeWidth={1.6} />
+            <span>{deduping ? 'Removing...' : 'Remove Duplicates'}</span>
+          </button>
           <button
             type="button"
             onClick={() => onExport('csv')}

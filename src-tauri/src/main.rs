@@ -11,9 +11,10 @@ use db::{import_archive_zip_file, Database};
 use directories::ProjectDirs;
 use models::{
     ActivityEvent, ActivityFilter, ActivityPage, ActivityStats, BridgeConfig, BridgeConfigPatch,
-    BrowserInfo, CaptionBackfillResult, DatabaseInfo, DesktopPrefs, DesktopPrefsPatch,
-    ExtensionDiagnostics, ImportRun, MissingXCaptionSummary, RebuildOptionsPatch, RebuildPreview,
-    RebuildScope, RebuildState, SelectorDiagnostic, XCaptionUpdate,
+    BrowserInfo, CaptionBackfillResult, DatabaseInfo, DeduplicateResult, DesktopPrefs,
+    DesktopPrefsPatch, ExtensionDiagnostics, ImportRun, MissingXCaptionSummary,
+    RebuildOptionsPatch, RebuildPreview, RebuildScope, RebuildState, SelectorDiagnostic,
+    XCaptionUpdate,
 };
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
@@ -72,6 +73,11 @@ fn query_activities(
 #[tauri::command]
 fn delete_activities(state: State<'_, AppState>, ids: Vec<String>) -> Result<usize, String> {
     state.db.delete_activities(&ids)
+}
+
+#[tauri::command]
+fn deduplicate_activities(state: State<'_, AppState>) -> Result<DeduplicateResult, String> {
+    state.db.deduplicate_all_activities()
 }
 
 #[tauri::command]
@@ -1065,6 +1071,7 @@ fn main() {
             get_stats,
             query_activities,
             delete_activities,
+            deduplicate_activities,
             pick_and_import_archive,
             get_import_runs,
             export_activities,

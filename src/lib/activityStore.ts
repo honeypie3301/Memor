@@ -3,6 +3,7 @@ import type {
   ActivityFilter,
   ActivityPage,
   ActivityStats,
+  DeduplicateResult,
 } from '../types/activity';
 
 export function getEffectiveTimestamp(event: ActivityEvent): string {
@@ -461,6 +462,273 @@ export function deduplicateActivities(
   }
 
   return { inserted, enriched, duplicateCount };
+}
+
+function isMissingCaptionForPlatform(platform: string, text: string | null | undefined): boolean {
+  if (platform === 'x') return isMissingOrPlaceholderXCaption(text);
+  return !text || !text.trim();
+}
+
+function extractTargetHandleForDedupe(
+  platform: string,
+  targetUsername: string | null | undefined,
+  targetUrl: string | null | undefined
+): string | null {
+  const direct = targetUsername?.trim().replace(/^@+/, '').toLowerCase();
+  if (direct) return direct;
+  const rawUrl = targetUrl?.trim();
+  if (!rawUrl) return null;
+  if (platform === 'x') {
+    const h = extractXHandleFromUrl(rawUrl);
+    if (h) return h.toLowerCase();
+  }
+  const withoutQuery = rawUrl.split(/[?#]/)[0].replace(/\/+$/, '');
+  const seg = withoutQuery.split('/').pop()?.trim().replace(/^@+/, '').toLowerCase();
+  return seg || null;
+}
+
+function normalizeGenericPostUrl(url: string | null | undefined): string | null {
+  const trimmed = url?.trim();
+  if (!trimmed) return null;
+  const cleaned = trimmed.split('#')[0].replace(/\/+$/, '').toLowerCase();
+  return cleaned || null;
+}
+
+export function buildCanonicalActivityKey(ev: ActivityEvent): string {
+  const rawPlat = (ev.platform ?? 'x').trim().toLowerCase() || 'x';
+  const normPlatform = rawPlat === 'twitter' ? 'x' : rawPlat;
+  const normEvent = ev.eventType.trim().toLowerCase();
+
+  if (normEvent === 'follow' || normEvent === 'unfollow') {
+    const handle = extractTargetHandleForDedupe(normPlatform, ev.targetUsername, ev.targetUrl);
+    if (handle) return `${normPlatform}|${normEvent}|user:${handle}`;
+    const url = normalizeGenericPostUrl(ev.targetUrl);
+    if (url) return `${normPlatform}|${normEvent}|url:${url}`;
+    return `id:${ev.id}`;
+  }
+
+  let postKey: string | null = null;
+  if (normPlatform === 'x') {
+    const numericId =
+      (ev.postId && /^\d+$/.test(ev.postId.trim()) ? ev.postId.trim() : null) ??
+      extractXStatusIdFromUrl(ev.postUrl);
+    if (numericId) {
+      postKey = `post:${numericId}`;
+    } else if (ev.postId?.trim()) {
+      postKey = `post:${ev.postId.trim().toLowerCase()}`;
+    } else {
+      const normUrl = normalizeXPostUrl(null, ev.postUrl, ev.postAuthorHandle);
+      if (normUrl) postKey = `url:${normUrl.toLowerCase()}`;
+    }
+  } else {
+    if (ev.postId?.trim()) {
+      postKey = `post:${ev.postId.trim().toLowerCase()}`;
+    } else {
+      const normUrl = normalizeGenericPostUrl(ev.postUrl);
+      if (normUrl) postKey = `url:${normUrl}`;
+    }
+  }
+
+  if (normEvent === 'comment') {
+    const normText = (ev.postText ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (postKey && normText && !isMissingCaptionForPlatform(normPlatform, normText)) {
+      return `${normPlatform}|comment|${postKey}|${normText}`;
+    }
+    return `id:${ev.id}`;
+  }
+
+  return postKey ? `${normPlatform}|${normEvent}|${postKey}` : `id:${ev.id}`;
+}
+
+interface DedupeMeta {
+  ev: ActivityEvent;
+  hasActivityAt: boolean;
+  originRank: number;
+  effectiveTsMs: number;
+  richnessScore: number;
+  dirty: boolean;
+  dupCount: number;
+}
+
+function scoreEventForDedupe(ev: ActivityEvent): DedupeMeta {
+  const normPlat = ((ev.platform ?? 'x').trim().toLowerCase() || 'x') === 'twitter'
+    ? 'x'
+    : (ev.platform ?? 'x').trim().toLowerCase() || 'x';
+  const hasActivityAt = Boolean(ev.activityAt && ev.activityAt.trim());
+  const originRank =
+    ev.sourceOrigin === 'live_extension' ? (ev.dedupeKey.startsWith('live:') ? 3 : 2) : 1;
+  const tsStr = hasActivityAt ? ev.activityAt! : ev.capturedAt;
+  const parsedTs = Date.parse(tsStr);
+  const effectiveTsMs = Number.isNaN(parsedTs) ? Number.MAX_SAFE_INTEGER : parsedTs;
+
+  let richnessScore = 0;
+  if (!isMissingCaptionForPlatform(normPlat, ev.postText)) richnessScore += 3;
+  if (ev.postAuthorHandle?.trim()) richnessScore += 2;
+  if (ev.postUrl?.trim()) richnessScore += 1;
+  if (ev.accountUsername?.trim()) richnessScore += 1;
+  if (ev.rawMeta) richnessScore += 1;
+
+  return {
+    ev: { ...ev },
+    hasActivityAt,
+    originRank,
+    effectiveTsMs,
+    richnessScore,
+    dirty: false,
+    dupCount: 0,
+  };
+}
+
+function isBetterDedupeSurvivor(
+  cand: DedupeMeta,
+  existing: DedupeMeta,
+  latestUndoTs: number | undefined
+): boolean {
+  if (cand.hasActivityAt !== existing.hasActivityAt) return cand.hasActivityAt;
+  if (cand.originRank !== existing.originRank) return cand.originRank > existing.originRank;
+  if (cand.effectiveTsMs !== existing.effectiveTsMs) {
+    const minTs = Math.min(cand.effectiveTsMs, existing.effectiveTsMs);
+    const maxTs = Math.max(cand.effectiveTsMs, existing.effectiveTsMs);
+    const hasInterveningUndo =
+      latestUndoTs !== undefined && latestUndoTs > minTs && latestUndoTs <= maxTs;
+    return hasInterveningUndo
+      ? cand.effectiveTsMs > existing.effectiveTsMs
+      : cand.effectiveTsMs < existing.effectiveTsMs;
+  }
+  return cand.richnessScore > existing.richnessScore;
+}
+
+function mergeDedupeMetadata(winner: DedupeMeta, donor: ActivityEvent): void {
+  const normPlat = ((winner.ev.platform ?? 'x').trim().toLowerCase() || 'x') === 'twitter'
+    ? 'x'
+    : (winner.ev.platform ?? 'x').trim().toLowerCase() || 'x';
+
+  if (
+    isMissingCaptionForPlatform(normPlat, winner.ev.postText) &&
+    !isMissingCaptionForPlatform(normPlat, donor.postText)
+  ) {
+    winner.ev.postText = donor.postText;
+    winner.dirty = true;
+  }
+
+  const fields: Array<
+    | 'accountUsername'
+    | 'accountDisplayName'
+    | 'postUrl'
+    | 'postAuthorHandle'
+    | 'postAuthorName'
+    | 'targetUsername'
+    | 'targetDisplayName'
+    | 'targetUrl'
+    | 'activityAt'
+    | 'sourceBrowser'
+    | 'rawMeta'
+  > = [
+    'accountUsername',
+    'accountDisplayName',
+    'postUrl',
+    'postAuthorHandle',
+    'postAuthorName',
+    'targetUsername',
+    'targetDisplayName',
+    'targetUrl',
+    'activityAt',
+    'sourceBrowser',
+    'rawMeta',
+  ];
+
+  for (const field of fields) {
+    const cur = winner.ev[field];
+    const incoming = donor[field];
+    if ((!cur || !String(cur).trim()) && incoming && String(incoming).trim()) {
+      winner.ev[field] = incoming;
+      winner.dirty = true;
+    }
+  }
+}
+
+export function deduplicateDatabaseRecords(events: ActivityEvent[]): {
+  kept: ActivityEvent[];
+  enriched: ActivityEvent[];
+  deletedIds: string[];
+  result: DeduplicateResult;
+} {
+  const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const undoMaxTs = new Map<string, number>();
+
+  for (const ev of events) {
+    const posType =
+      ev.eventType === 'unlike'
+        ? 'like'
+        : ev.eventType === 'unbookmark'
+          ? 'bookmark'
+          : ev.eventType === 'unfollow'
+            ? 'follow'
+            : ev.eventType === 'undislike'
+              ? 'dislike'
+              : null;
+    if (!posType) continue;
+    const posKey = buildCanonicalActivityKey({ ...ev, eventType: posType });
+    if (posKey.startsWith('id:')) continue;
+    const parsed = Date.parse(ev.activityAt?.trim() ? ev.activityAt : ev.capturedAt);
+    const ts = Number.isNaN(parsed) ? Number.MAX_SAFE_INTEGER : parsed;
+    const prev = undoMaxTs.get(posKey);
+    if (prev === undefined || ts > prev) undoMaxTs.set(posKey, ts);
+  }
+
+  const survivors = new Map<string, DedupeMeta>();
+  const deletedIds: string[] = [];
+  let duplicateGroups = 0;
+
+  for (const ev of events) {
+    const cand = scoreEventForDedupe(ev);
+    const key = buildCanonicalActivityKey(ev);
+    const existing = survivors.get(key);
+    if (!existing) {
+      survivors.set(key, cand);
+      continue;
+    }
+    if (existing.dupCount === 0) duplicateGroups++;
+    const latestUndo = undoMaxTs.get(key);
+    if (isBetterDedupeSurvivor(cand, existing, latestUndo)) {
+      const prevDupCount = existing.dupCount;
+      const prevId = existing.ev.id;
+      mergeDedupeMetadata(cand, existing.ev);
+      cand.dupCount = prevDupCount + 1;
+      deletedIds.push(prevId);
+      survivors.set(key, cand);
+    } else {
+      mergeDedupeMetadata(existing, cand.ev);
+      existing.dupCount += 1;
+      deletedIds.push(cand.ev.id);
+    }
+  }
+
+  const kept: ActivityEvent[] = [];
+  const enriched: ActivityEvent[] = [];
+  for (const surv of survivors.values()) {
+    kept.push(surv.ev);
+    if (surv.dirty) enriched.push(surv.ev);
+  }
+
+  const elapsedMs = Math.max(
+    0,
+    Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - started)
+  );
+
+  return {
+    kept,
+    enriched,
+    deletedIds,
+    result: {
+      scannedRows: events.length,
+      duplicateGroups,
+      deletedCount: deletedIds.length,
+      enrichedCount: enriched.length,
+      remainingRows: kept.length,
+      elapsedMs,
+    },
+  };
 }
 
 function csvEscape(value: string | null | undefined): string {
