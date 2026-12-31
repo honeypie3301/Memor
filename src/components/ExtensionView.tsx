@@ -532,10 +532,10 @@ export function ExtensionView({
 
       <section className="border border-neutral-800 bg-black p-4 space-y-3">
         <div>
-          <h3 className="text-xs font-medium text-neutral-200">Phone Catch-Up Scanner (X)</h3>
+          <h3 className="text-xs font-medium text-neutral-200">Phone Catch-Up Scanner (X &amp; Facebook)</h3>
           <p className="mt-1 text-xs text-neutral-400">
-            Open and scroll your own Likes, Bookmarks, or Following pages in your desktop browser with Memor Sight v{REQUIRED_EXTENSION_VERSION}+ enabled to automatically capture actions tapped on your phone. Repeat scans are deduplicated safely using stable{' '}
-            <code className="font-mono text-neutral-300">sync:x:...</code> keys.
+            Open and scroll your X Likes/Bookmarks/Following pages or Facebook Saved/Activity pages in your desktop browser with Memor Sight v{REQUIRED_EXTENSION_VERSION}+ enabled to automatically capture actions tapped on your phone. Repeat scans are deduplicated safely using stable{' '}
+            <code className="font-mono text-neutral-300">sync:...</code> keys.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -561,14 +561,14 @@ export function ExtensionView({
                   onClick={() => void openExternalUrl(likesUrl)}
                   className="h-8 px-3 border border-neutral-700 bg-black text-xs text-neutral-200 hover:border-white hover:text-white disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                 >
-                  Open Likes
+                  Open X Likes
                 </button>
                 <button
                   type="button"
                   onClick={() => void openExternalUrl('https://x.com/i/bookmarks')}
                   className="h-8 px-3 border border-neutral-700 bg-black text-xs text-neutral-200 hover:border-white hover:text-white cursor-pointer whitespace-nowrap"
                 >
-                  Open Bookmarks
+                  Open X Bookmarks
                 </button>
                 <button
                   type="button"
@@ -577,7 +577,21 @@ export function ExtensionView({
                   onClick={() => void openExternalUrl(followingUrl)}
                   className="h-8 px-3 border border-neutral-700 bg-black text-xs text-neutral-200 hover:border-white hover:text-white disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                 >
-                  Open Following
+                  Open X Following
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void openExternalUrl('https://www.facebook.com/saved')}
+                  className="h-8 px-3 border border-neutral-700 bg-black text-xs text-neutral-200 hover:border-white hover:text-white cursor-pointer whitespace-nowrap"
+                >
+                  Open Facebook Saved
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void openExternalUrl('https://www.facebook.com/allactivity')}
+                  className="h-8 px-3 border border-neutral-700 bg-black text-xs text-neutral-200 hover:border-white hover:text-white cursor-pointer whitespace-nowrap"
+                >
+                  Open Facebook Activity
                 </button>
               </>
             );

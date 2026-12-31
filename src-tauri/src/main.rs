@@ -459,6 +459,12 @@ fn get_extension_diagnostics(state: State<'_, AppState>) -> Result<ExtensionDiag
             last_seen_at: None,
             healthy: true,
         },
+        SelectorDiagnostic {
+            signal: "Facebook Reactions, Saved, Follows & Comments".to_string(),
+            matched_count: 0,
+            last_seen_at: None,
+            healthy: true,
+        },
     ];
     let mut warnings = Vec::new();
     let mut selector_health = "unknown".to_string();

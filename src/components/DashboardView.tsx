@@ -174,7 +174,7 @@ export function DashboardView({ stats, recentActivities, onNavigate }: Dashboard
           <div className="py-12 px-6 text-center">
             <h4 className="font-editorial text-2xl text-white">No Activity Recorded Yet</h4>
             <p className="mt-2 text-xs text-neutral-400 max-w-md mx-auto leading-relaxed">
-              Install the browser extension for X, Bluesky, and YouTube or import an X account archive ZIP to populate your local database.
+              Install the browser extension for X, Bluesky, YouTube, and Facebook or import an X or Facebook archive ZIP to populate your local database.
             </p>
             <div className="mt-5 flex items-center justify-center gap-3">
               <button
@@ -203,9 +203,11 @@ export function DashboardView({ stats, recentActivities, onNavigate }: Dashboard
                   ? `@${ev.targetUsername ?? 'unknown'}`
                   : ev.postAuthorHandle
                     ? `@${ev.postAuthorHandle}`
-                    : ev.postId
-                      ? `Post ${ev.postId}`
-                      : `${platformLabel} Post`;
+                    : ev.postAuthorName
+                      ? ev.postAuthorName
+                      : ev.postId
+                        ? `Post ${ev.postId}`
+                        : `${platformLabel} Post`;
 
               return (
                 <div

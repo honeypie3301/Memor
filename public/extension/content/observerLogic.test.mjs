@@ -14,6 +14,9 @@ import {
   parseXDocumentCaption,
   parseBskyPostUrl,
   parseYouTubeUrl,
+  parseFacebookUrl,
+  classifyFacebookControlState,
+  normalizeFacebookReactionLabel,
   isSupportedPlatformUrl,
   detectBrowserName,
 } from './observerLogic.js';
@@ -166,3 +169,66 @@ test('parseStatusUrl, Bluesky/YouTube URLs, and detectBrowserName work accuratel
   );
   assert.equal(normalizeXPostUrl('1899999999999', null, null), 'https://x.com/i/status/1899999999999');
 });
+
+test('Facebook control classifiers, reaction labels, URL parser, and supported URLs work accurately', () => {
+  assert.equal(isSupportedPlatformUrl('https://www.facebook.com/feed'), true);
+  assert.equal(isSupportedPlatformUrl('https://web.facebook.com/reel/123'), true);
+  assert.equal(isSupportedPlatformUrl('https://m.facebook.com/feed'), false);
+
+  assert.equal(normalizeFacebookReactionLabel('Remove Love'), 'love');
+  assert.equal(normalizeFacebookReactionLabel('Haha'), 'haha');
+
+  const likeBefore = classifyFacebookControlState({ ariaLabel: 'Like', ariaPressed: 'false' });
+  const likeAfter = classifyFacebookControlState({ ariaLabel: 'Remove Like', ariaPressed: 'true' });
+  assert.equal(resolveTransitionEventType(likeBefore, likeAfter), 'like');
+  assert.equal(resolveTransitionEventType(likeAfter, likeBefore), 'unlike');
+
+  const scopedBefore = classifyFacebookControlState({ ariaLabel: 'Like this post' });
+  const unlikeAfter = classifyFacebookControlState({ ariaLabel: 'Unlike' });
+  const changeReactionAfter = classifyFacebookControlState({ ariaLabel: 'Change reaction' });
+  const youReactedAfter = classifyFacebookControlState({ ariaLabel: 'You reacted with Love' });
+  assert.equal(resolveTransitionEventType(scopedBefore, unlikeAfter), 'like');
+  assert.equal(resolveTransitionEventType(scopedBefore, changeReactionAfter), 'like');
+  assert.equal(resolveTransitionEventType(scopedBefore, youReactedAfter), 'like');
+  assert.equal(youReactedAfter?.reactionType, 'love');
+
+  assert.equal(classifyFacebookControlState({ ariaLabel: 'Like (12)' })?.active, false);
+  assert.equal(classifyFacebookControlState({ ariaLabel: 'Like · 5 reactions' })?.active, false);
+  assert.equal(classifyFacebookControlState({ ariaLabel: 'React to post' })?.active, false);
+  assert.equal(classifyFacebookControlState({ ariaLabel: '', textContent: 'Like 24' })?.active, false);
+  assert.equal(classifyFacebookControlState({ ariaLabel: 'Liked by 5 people' }), null);
+  assert.equal(classifyFacebookControlState({ ariaLabel: 'See who reacted to this post' }), null);
+
+  const loveTray = classifyFacebookControlState({ ariaLabel: 'Love' });
+  assert.equal(loveTray?.category, 'like');
+  assert.equal(loveTray?.reactionType, 'love');
+
+  const saveBefore = classifyFacebookControlState({ ariaLabel: 'Save post', textContent: 'Save post' });
+  const saveAfter = classifyFacebookControlState({ ariaLabel: 'Unsave post', textContent: 'Unsave' });
+  assert.equal(resolveTransitionEventType(saveBefore, saveAfter), 'bookmark');
+  assert.equal(resolveTransitionEventType(saveAfter, saveBefore), 'unbookmark');
+
+  const followBefore = classifyFacebookControlState({ ariaLabel: 'Follow', textContent: 'Follow' });
+  const followAfter = classifyFacebookControlState({ ariaLabel: 'Following', textContent: 'Following' });
+  assert.equal(resolveTransitionEventType(followBefore, followAfter), 'follow');
+
+  const fbUrl = parseFacebookUrl('https://web.facebook.com/devpage/posts/pfbid099?__cft__=1');
+  assert.equal(fbUrl.postId, 'pfbid099');
+  assert.equal(fbUrl.authorHandle, 'devpage');
+  assert.equal(fbUrl.postUrl, 'https://www.facebook.com/devpage/posts/pfbid099');
+
+  const unreactActive = classifyFacebookControlState({ ariaLabel: 'Unreact', ariaPressed: 'true' });
+  assert.equal(unreactActive?.category, 'like');
+  assert.equal(unreactActive?.active, true);
+  assert.equal(resolveTransitionEventType(unreactActive, likeBefore), 'unlike');
+
+  const cancelLove = classifyFacebookControlState({ ariaLabel: 'Cancel Love' });
+  assert.equal(cancelLove?.active, true);
+  assert.equal(cancelLove?.reactionType, 'love');
+
+  const textLoveWithLikeAria = classifyFacebookControlState({ ariaLabel: 'Like', textContent: 'Love' });
+  assert.equal(textLoveWithLikeAria?.active, true);
+  assert.equal(textLoveWithLikeAria?.reactionType, 'love');
+  assert.equal(resolveTransitionEventType(textLoveWithLikeAria, likeBefore), 'unlike');
+});
+

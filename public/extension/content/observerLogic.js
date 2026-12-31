@@ -370,13 +370,293 @@ export function parseYouTubeUrl(href) {
   return { postId: null, postUrl: null };
 }
 
+const FB_HOSTS = new Set([
+  'facebook.com',
+  'www.facebook.com',
+  'web.facebook.com',
+  'm.facebook.com',
+  'mbasic.facebook.com',
+  'fb.com',
+  'www.fb.com',
+]);
+
+const FB_KEPT_QUERY_PARAMS = [
+  'story_fbid',
+  'fbid',
+  'v',
+  'id',
+  'set',
+  'comment_id',
+  'reply_comment_id',
+  'multi_permalinks',
+];
+
+const FB_RESERVED_SEGMENTS = new Set([
+  'watch',
+  'reel',
+  'reels',
+  'photo',
+  'photos',
+  'videos',
+  'permalink.php',
+  'story.php',
+  'profile.php',
+  'groups',
+  'pages',
+  'events',
+  'saved',
+  'bookmarks',
+  'friends',
+  'following',
+  'marketplace',
+  'gaming',
+  'stories',
+  'share',
+  'sharer.php',
+  'allactivity',
+  'hashtag',
+  'search',
+]);
+
+const FB_REACTION_NAMES = ['like', 'love', 'care', 'haha', 'wow', 'sad', 'angry'];
+
+export function normalizeFacebookReactionLabel(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return null;
+  for (const name of FB_REACTION_NAMES) {
+    if (
+      lower === name ||
+      new RegExp(`\\b(?:remove\\s+)?${name}(?:d|\\s+reaction)?\\b`, 'i').test(lower)
+    ) {
+      return name;
+    }
+  }
+  return null;
+}
+
+export function parseFacebookUrl(href) {
+  if (!href || typeof href !== 'string') {
+    return { postId: null, postUrl: null, authorHandle: null, targetKind: null };
+  }
+  try {
+    const parsed = new URL(href.trim(), 'https://www.facebook.com');
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'l.facebook.com' || host === 'lm.facebook.com') {
+      return { postId: null, postUrl: null, authorHandle: null, targetKind: null };
+    }
+    if (!FB_HOSTS.has(host) && !host.endsWith('.facebook.com')) {
+      return { postId: null, postUrl: null, authorHandle: null, targetKind: null };
+    }
+
+    const cleanParams = new URLSearchParams();
+    for (const key of FB_KEPT_QUERY_PARAMS) {
+      const val = parsed.searchParams.get(key);
+      if (val) cleanParams.set(key, val);
+    }
+    const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+    const qs = cleanParams.toString();
+    const postUrl = `https://www.facebook.com${pathname}${qs ? `?${qs}` : ''}`;
+
+    const segments = pathname.split('/').filter(Boolean);
+    let authorHandle = null;
+    let postId = null;
+    let targetKind = null;
+
+    const storyFbid = parsed.searchParams.get('story_fbid');
+    const fbid = parsed.searchParams.get('fbid');
+    const watchV = parsed.searchParams.get('v');
+    const commentId =
+      parsed.searchParams.get('reply_comment_id') || parsed.searchParams.get('comment_id');
+
+    if (storyFbid) {
+      postId = storyFbid;
+      targetKind = 'post';
+    } else if (fbid) {
+      postId = fbid;
+      targetKind = pathname.includes('photo') ? 'photo' : 'post';
+    } else if (watchV && (pathname === '/watch' || pathname === '/video.php')) {
+      postId = watchV;
+      targetKind = 'video';
+    } else if (segments.length >= 2 && segments[0] === 'reel') {
+      postId = segments[1];
+      targetKind = 'reel';
+    } else if (
+      segments.length >= 4 &&
+      segments[0] === 'groups' &&
+      (segments[2] === 'posts' || segments[2] === 'permalink')
+    ) {
+      postId = segments[3];
+      authorHandle = `groups/${segments[1]}`;
+      targetKind = 'group_post';
+    } else if (segments.length >= 3 && (segments[1] === 'posts' || segments[1] === 'videos')) {
+      authorHandle = FB_RESERVED_SEGMENTS.has(segments[0].toLowerCase()) ? null : segments[0];
+      postId = segments[2];
+      targetKind = segments[1] === 'videos' ? 'video' : 'post';
+    } else if (
+      segments.length >= 3 &&
+      segments[0] === 'share' &&
+      (segments[1] === 'p' || segments[1] === 'r' || segments[1] === 'v')
+    ) {
+      postId = segments[2];
+      targetKind = segments[1] === 'r' ? 'reel' : segments[1] === 'v' ? 'video' : 'post';
+    } else if (segments.length >= 3 && segments[1] === 'photos') {
+      authorHandle = FB_RESERVED_SEGMENTS.has(segments[0].toLowerCase()) ? null : segments[0];
+      postId = segments[segments.length - 1];
+      targetKind = 'photo';
+    } else if (segments.length === 1 && !FB_RESERVED_SEGMENTS.has(segments[0].toLowerCase())) {
+      authorHandle = segments[0];
+      targetKind = 'page';
+    } else if (pathname === '/profile.php' && parsed.searchParams.get('id')) {
+      authorHandle = parsed.searchParams.get('id');
+      targetKind = 'page';
+    }
+
+    if (commentId && postId) {
+      postId = `${postId}#${commentId}`;
+    }
+
+    return { postId, postUrl, authorHandle, targetKind };
+  } catch {
+    return { postId: null, postUrl: null, authorHandle: null, targetKind: null };
+  }
+}
+
+export function classifyFacebookControlState(signals) {
+  const ariaLabel = (signals.ariaLabel || '').toLowerCase().trim();
+  const ariaPressed = signals.ariaPressed || '';
+  const text = (signals.textContent || '').toLowerCase().trim();
+  const testId = (signals.dataTestId || '').toLowerCase();
+
+  // Save / Unsave (Reels/Watch button or ... menu item)
+  if (
+    /\bunsave\b|\bremove from saved\b/.test(ariaLabel) ||
+    /\bunsave\b|\bremove from saved\b/.test(text) ||
+    ((/\bsave\s+(?:post|video|reel|link|item|photo|to saved)\b|^save$/.test(ariaLabel) ||
+      /\bsave\s+(?:post|video|reel|link|item|photo|to saved)\b|^save$/.test(text)) &&
+      ariaPressed === 'true')
+  ) {
+    return { category: 'bookmark', active: true, signal: 'fb:saved' };
+  }
+  if (
+    /\bsave\s+(?:post|video|reel|link|item|photo|to saved)\b|^save$/.test(ariaLabel) ||
+    /\bsave\s+(?:post|video|reel|link|item|photo|to saved)\b|^save$/.test(text)
+  ) {
+    return { category: 'bookmark', active: false, signal: 'fb:save' };
+  }
+
+  // Follow / Following / Unfollow
+  if (
+    /^(?:following|unfollow)\b/.test(ariaLabel) ||
+    /^(?:following|unfollow)\b/.test(text)
+  ) {
+    return { category: 'follow', active: true, signal: 'fb:following' };
+  }
+  if (
+    /^(?:follow|follow page)\b/.test(ariaLabel) ||
+    text === 'follow' ||
+    text === 'follow page'
+  ) {
+    return { category: 'follow', active: false, signal: 'fb:follow' };
+  }
+
+  // Like / Reactions (Like, Love, Care, Haha, Wow, Sad, Angry)
+  if (
+    /^(?:remove|undo|unreact|clear|cancel|delete)\s+(?:your\s+)?(?:like|love|care|haha|wow|sad|angry|reaction)\b/.test(
+      ariaLabel
+    ) ||
+    /^(?:unlike|un-like|unreact)\b/.test(ariaLabel) ||
+    (!ariaLabel && /^(?:unlike|un-like|unreact)\b/.test(text))
+  ) {
+    const reactionType = normalizeFacebookReactionLabel(ariaLabel) || 'like';
+    return {
+      category: 'like',
+      active: true,
+      reactionType,
+      signal: `fb:remove_${reactionType}`,
+    };
+  }
+  if (/^change\s+(?:.+\s+)?reaction\b/.test(ariaLabel)) {
+    const reactionType =
+      normalizeFacebookReactionLabel(ariaLabel) || normalizeFacebookReactionLabel(text) || 'like';
+    return {
+      category: 'like',
+      active: true,
+      reactionType,
+      signal: `fb:change_${reactionType}`,
+    };
+  }
+  if (/^(?:you\s+)?reacted\b/.test(ariaLabel)) {
+    const reactionType =
+      normalizeFacebookReactionLabel(ariaLabel) || normalizeFacebookReactionLabel(text) || 'like';
+    return {
+      category: 'like',
+      active: true,
+      reactionType,
+      signal: `fb:reacted_${reactionType}`,
+    };
+  }
+  const exactMatch =
+    /^(?:react with\s+|like\s+(?:this\s+)?)?(like|love|care|haha|wow|sad|angry|liked|loved|cared)(?:\s+(?:this\s+)?(?:post|photo|video|reel|comment|reply|item|page|status|story))?$/i.exec(
+      ariaLabel || text
+    );
+  const isNonActionSummary =
+    /\b(?:likes?|reactions?)\s+by\b|\bpeople\s+who\b|\bwho\s+reacted\b|\bsee\s+who\b|\bview\s+likes\b/i.test(
+      ariaLabel
+    );
+  const isGenericReact =
+    /^react(?:\s+(?:to\s+(?:this\s+)?(?:post|photo|video|reel|comment|reply|status|story)|or\s+like))?$/i.test(
+      ariaLabel
+    );
+  const isScopedLikeAria =
+    !isNonActionSummary &&
+    /^like(?:\s*[·•,:-]\s*.*|\s+(?:or\s+react|and\s+react|button|to\s+react).*|\s*\(\s*[\d,.kmb]+\s*\)|\s+[\d,.]+[kmb]?)?$/i.test(
+      ariaLabel
+    );
+  const isLikeTextWithCount = !ariaLabel && /^like(?:\s+[\d,.]+[kmb]?)?$/i.test(text);
+  const exactReaction = normalizeFacebookReactionLabel(exactMatch?.[1] || '');
+  const textReaction = /^(?:love|care|haha|wow|sad|angry|liked|loved|cared)$/i.test(text)
+    ? normalizeFacebookReactionLabel(text)
+    : null;
+  if (
+    exactReaction ||
+    isGenericReact ||
+    isScopedLikeAria ||
+    isLikeTextWithCount ||
+    testId.includes('reaction') ||
+    ariaLabel === 'like'
+  ) {
+    const reactionType =
+      (textReaction && (ariaLabel === 'like' || !ariaLabel) ? textReaction : null) ||
+      exactReaction ||
+      normalizeFacebookReactionLabel(text) ||
+      'like';
+    const isLikedWord = /^(?:liked|loved|cared)\b/.test(ariaLabel) || /^(?:liked|loved|cared)\b/.test(text);
+    const active =
+      ariaPressed === 'true' ||
+      isLikedWord ||
+      Boolean(textReaction && reactionType !== 'like') ||
+      (reactionType !== 'like' && text === reactionType);
+    return {
+      category: 'like',
+      active,
+      reactionType,
+      signal: active ? `fb:reacted_${reactionType}` : `fb:${reactionType}`,
+    };
+  }
+
+  return null;
+}
+
 export function isSupportedPlatformUrl(url) {
   if (typeof url !== 'string') return false;
   return (
     url.startsWith('https://x.com/') ||
     url.startsWith('https://twitter.com/') ||
     url.startsWith('https://bsky.app/') ||
-    url.startsWith('https://www.youtube.com/')
+    url.startsWith('https://www.youtube.com/') ||
+    url.startsWith('https://www.facebook.com/') ||
+    url.startsWith('https://web.facebook.com/')
   );
 }
 

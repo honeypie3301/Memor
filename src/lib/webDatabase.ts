@@ -10,6 +10,11 @@ import {
   serializeActivitiesToJson,
 } from './activityStore';
 import { parseArchiveFileEntry, parseXArchiveZipBytes } from './archiveParser';
+import {
+  classifyFacebookArchiveFileName,
+  parseFacebookArchiveFileEntry,
+  parseFacebookArchiveZipBytes,
+} from './facebookArchiveParser';
 import { getRegisteredPlatforms } from './platforms/registry';
 import {
   buildRebuildQueueFromEvents,
@@ -217,6 +222,32 @@ const SEED_ACTIVITIES: ActivityEvent[] = [
     sourceBrowser: 'chrome',
     dedupeKey: 'live:youtube:bookmark:dQw4w9WgXcQ:seed8',
     rawMeta: JSON.stringify({ platform: 'youtube', hasMedia: true }),
+  },
+  {
+    id: 'evt_seed_09',
+    platform: 'facebook',
+    eventType: 'like',
+    sourceOrigin: 'live_extension',
+    accountUsername: null,
+    accountDisplayName: null,
+    postId: 'pfbid02MemorFbSeedExample1',
+    postUrl: 'https://www.facebook.com/engineering/posts/pfbid02MemorFbSeedExample1',
+    postText: 'Local-first social archives keep your reactions and saved posts searchable forever.',
+    postAuthorHandle: 'engineering',
+    postAuthorName: 'Meta Engineering',
+    targetUsername: null,
+    targetDisplayName: null,
+    targetUrl: null,
+    activityAt: '2026-12-30T08:40:00.000Z',
+    capturedAt: '2026-12-30T08:40:01.000Z',
+    sourceBrowser: 'opera_gx',
+    dedupeKey: 'live:facebook:like:pfbid02MemorFbSeedExample1:seed9',
+    rawMeta: JSON.stringify({
+      platform: 'facebook',
+      reactionType: 'love',
+      targetKind: 'post',
+      hasMedia: false,
+    }),
   },
 ];
 
@@ -498,17 +529,20 @@ export async function webImportFiles(
   for (const file of files) {
     if (file.name.toLowerCase().endsWith('.zip')) {
       try {
-        const res = parseXArchiveZipBytes(file.bytes, startedAt);
-        collected = collected.concat(res.events);
-        skippedCount += res.skippedCount;
-        errorCount += res.errorCount;
-        if (res.detectedFiles.length > 0) {
-          notes.push(`Files: ${res.detectedFiles.join(', ')}`);
+        const xRes = parseXArchiveZipBytes(file.bytes, startedAt);
+        const fbRes = parseFacebookArchiveZipBytes(file.bytes, startedAt);
+        collected = collected.concat(xRes.events, fbRes.events);
+        skippedCount += xRes.skippedCount + fbRes.skippedCount;
+        errorCount += xRes.errorCount + fbRes.errorCount;
+        const allDetected = [...xRes.detectedFiles, ...fbRes.detectedFiles];
+        if (allDetected.length > 0) {
+          notes.push(`Files: ${allDetected.join(', ')}`);
         } else {
-          notes.push('No supported like/following/bookmark files found in ZIP');
+          notes.push('No supported X or Facebook archive files found in ZIP');
         }
-        if (res.errors.length > 0) {
-          notes.push(...res.errors);
+        const allErrors = [...xRes.errors, ...fbRes.errors];
+        if (allErrors.length > 0) {
+          notes.push(...allErrors);
         }
       } catch (err) {
         errorCount++;
@@ -517,15 +551,29 @@ export async function webImportFiles(
     } else {
       try {
         const text = new TextDecoder().decode(file.bytes);
-        const matchedAdapter = getRegisteredPlatforms().find((p) =>
-          p.archiveParser?.canHandleEntry(file.name) && p.archiveParser?.parseFileEntry
-        );
-        const res = matchedAdapter?.archiveParser?.parseFileEntry
-          ? matchedAdapter.archiveParser.parseFileEntry(file.name, text, startedAt)
-          : parseArchiveFileEntry(file.name, text, startedAt);
-        collected = collected.concat(res.events);
-        skippedCount += res.skipped;
-        notes.push(`Parsed ${file.name}`);
+        const fbKind = classifyFacebookArchiveFileName(file.name);
+        const fbRes = fbKind || file.name.toLowerCase().endsWith('.json')
+          ? parseFacebookArchiveFileEntry(file.name, text, startedAt)
+          : { events: [], skipped: 0 };
+
+        if (fbRes.events.length > 0 || fbRes.skipped > 0 || fbKind) {
+          collected = collected.concat(fbRes.events);
+          skippedCount += fbRes.skipped;
+          notes.push(`Parsed ${file.name} (Facebook)`);
+        } else {
+          const matchedAdapter = getRegisteredPlatforms().find(
+            (p) =>
+              p.id !== 'facebook' &&
+              p.archiveParser?.canHandleEntry(file.name) &&
+              p.archiveParser?.parseFileEntry
+          );
+          const res = matchedAdapter?.archiveParser?.parseFileEntry
+            ? matchedAdapter.archiveParser.parseFileEntry(file.name, text, startedAt)
+            : parseArchiveFileEntry(file.name, text, startedAt);
+          collected = collected.concat(res.events);
+          skippedCount += res.skipped;
+          notes.push(`Parsed ${file.name}`);
+        }
       } catch (err) {
         errorCount++;
         notes.push(`${file.name}: ${err instanceof Error ? err.message : 'Parse error'}`);
@@ -796,6 +844,7 @@ export async function webGetExtensionDiagnostics(): Promise<ExtensionDiagnostics
       { signal: 'Bookmark / Remove (data-testid & aria-label)', matchedCount: 0, lastSeenAt: null, healthy: true },
       { signal: 'Follow / Subscribe (state flip observer)', matchedCount: 0, lastSeenAt: null, healthy: true },
       { signal: 'YouTube Dislikes & Comments (video/comment observer)', matchedCount: 0, lastSeenAt: null, healthy: true },
+      { signal: 'Facebook Reactions, Saved, Follows & Comments', matchedCount: 0, lastSeenAt: null, healthy: true },
     ],
     warnings: [
       'Running in Web Preview mode. Start Memor.exe on Windows to run the authenticated localhost bridge (127.0.0.1).',

@@ -1,4 +1,4 @@
-export type PlatformId = 'x' | 'bsky' | 'youtube' | (string & {});
+export type PlatformId = 'x' | 'bsky' | 'youtube' | 'facebook' | (string & {});
 
 export type ActivityEventType =
   | 'like'

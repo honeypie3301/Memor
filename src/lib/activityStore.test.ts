@@ -155,7 +155,11 @@ test('tokenized multi-word search, parseRawMeta, and duplicate metadata enrichme
   );
   assert.equal(meta.hasMedia, true);
   assert.equal(meta.quotedPostUrl, 'https://x.com/rustlang/status/123');
-  assert.deepEqual(parseRawMeta('not-json'), { hasMedia: false, quotedPostUrl: null });
+  assert.deepEqual(parseRawMeta('not-json'), {
+    hasMedia: false,
+    quotedPostUrl: null,
+    reactionType: null,
+  });
 
   const sparseExisting: ActivityEvent[] = [
     {
@@ -536,4 +540,62 @@ test('deduplicateDatabaseRecords collapses cross-source duplicates, enriches sur
   assert.equal(medusa.postText, 'Medusa wip');
   assert.equal(medusa.postAuthorHandle, 'eSM1LE_');
 });
+
+test('Facebook platform filtering, reactionType search, and canonical dedupe work seamlessly', () => {
+  const fbRecords: ActivityEvent[] = [
+    {
+      ...sampleEvents[0],
+      id: 'fb_arch_love',
+      platform: 'fb.com',
+      eventType: 'like',
+      sourceOrigin: 'archive_import',
+      postId: 'pfbid0fb1',
+      postUrl: 'https://web.facebook.com/eng/posts/pfbid0fb1?__cft__=xyz',
+      postText: 'Reacted Love to Engineering post',
+      postAuthorHandle: 'eng',
+      activityAt: '2026-12-30T10:00:00.000Z',
+      capturedAt: '2026-12-31T00:00:00.000Z',
+      dedupeKey: 'archive:facebook:like:post:pfbid0fb1',
+      rawMeta: JSON.stringify({ platform: 'facebook', reactionType: 'love' }),
+    },
+    {
+      ...sampleEvents[0],
+      id: 'fb_sync_love',
+      platform: 'facebook',
+      eventType: 'like',
+      sourceOrigin: 'live_extension',
+      postId: 'pfbid0fb1',
+      postUrl: 'https://www.facebook.com/eng/posts/pfbid0fb1',
+      postText: null,
+      postAuthorHandle: 'eng',
+      activityAt: '2026-12-31T12:00:00.000Z',
+      capturedAt: '2026-12-31T12:00:01.000Z',
+      dedupeKey: 'sync:facebook:like:post:pfbid0fb1',
+      rawMeta: JSON.stringify({ platform: 'facebook', reactionType: 'love' }),
+    },
+  ];
+
+  const meta = parseRawMeta(fbRecords[0].rawMeta);
+  assert.equal(meta.reactionType, 'love');
+
+  const filtered = filterAndPaginateActivities(fbRecords, {
+    search: 'love',
+    platform: 'facebook',
+    eventType: 'like',
+    sourceOrigin: 'all',
+    username: '',
+    dateFrom: '',
+    dateTo: '',
+    sortOrder: 'newest',
+    page: 1,
+    pageSize: 25,
+  });
+  assert.equal(filtered.totalCount, 2);
+
+  const deduped = deduplicateDatabaseRecords(fbRecords);
+  assert.equal(deduped.result.deletedCount, 1);
+  assert.equal(deduped.kept[0].id, 'fb_sync_love');
+  assert.equal(deduped.kept[0].postText, 'Reacted Love to Engineering post');
+});
+
 

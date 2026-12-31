@@ -1,5 +1,5 @@
-export const REQUIRED_EXTENSION_VERSION = '1.0.6';
-export const DESKTOP_BUILD_ID = '2026-12-30-catchup-retry';
+export const REQUIRED_EXTENSION_VERSION = '1.0.7';
+export const DESKTOP_BUILD_ID = '2026-12-31-facebook';
 export const DESKTOP_REMINDER_STORAGE_KEY = 'memor_desktop_rebuild_ack_v1';
 
 export function isVersionOlder(

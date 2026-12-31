@@ -21,7 +21,7 @@ async function refreshStatus() {
   const status = await chrome.runtime.sendMessage({ type: 'XAL_GET_STATUS' });
   if (!status) return;
 
-  const version = status.extensionVersion || '1.0.6';
+  const version = status.extensionVersion || '1.0.7';
   browserTag.textContent = `${status.browser || 'chromium'} · v${version}`;
   statusVal.textContent =
     status.lastSyncStatus === 'connected'

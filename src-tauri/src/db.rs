@@ -2418,10 +2418,15 @@ pub fn import_archive_zip_file(
 
     let mut account_username: Option<String> = None;
     let mut account_display_name: Option<String> = None;
-    let mut target_indices = Vec::new();
+    let mut fb_account_username: Option<String> = None;
+    let mut fb_account_display_name: Option<String> = None;
+    let mut target_indices: Vec<(usize, String, &'static str, &'static str)> = Vec::new();
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| format!("ZIP entry error: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
         let name = entry.name().to_string();
         if let Some(kind) = classify_archive_entry(&name) {
             if kind == "account" {
@@ -2442,8 +2447,34 @@ pub fn import_archive_zip_file(
                     }
                 }
             } else {
-                target_indices.push((i, name, kind));
+                target_indices.push((i, name, "x", kind));
             }
+            continue;
+        }
+
+        if let Some(fb_kind) = classify_facebook_archive_entry(&name) {
+            if fb_kind == "account" {
+                let mut content = String::new();
+                if entry.read_to_string(&mut content).is_ok() {
+                    if let Ok(mut json_val) = serde_json::from_str::<JsonValue>(&content) {
+                        decode_fb_json_tree(&mut json_val);
+                        let (uname, dname) = extract_fb_account_info(&json_val);
+                        if uname.is_some() {
+                            fb_account_username = uname;
+                        }
+                        if dname.is_some() {
+                            fb_account_display_name = dname;
+                        }
+                    }
+                }
+            } else {
+                target_indices.push((i, name, "facebook", fb_kind));
+            }
+            continue;
+        }
+
+        if name.to_ascii_lowercase().ends_with(".json") {
+            target_indices.push((i, name, "facebook_probe", "probe"));
         }
     }
 
@@ -2454,52 +2485,119 @@ pub fn import_archive_zip_file(
     let mut error_count = 0i64;
     let mut notes = Vec::new();
 
-    for (idx, (zip_idx, name, kind)) in target_indices.iter().enumerate() {
-        let _ = app.emit(
-            "import_progress",
-            ImportProgress {
-                run_id: run_id.clone(),
-                stage: format!("Parsing {name}"),
-                processed_files: idx,
-                total_files,
-                imported_count,
-                skipped_count,
-                duplicate_count,
-            },
-        );
-
+    for (idx, (zip_idx, name, source_plat, kind)) in target_indices.iter().enumerate() {
         let mut entry = match archive.by_index(*zip_idx) {
             Ok(e) => e,
             Err(e) => {
-                error_count += 1;
-                notes.push(format!("{name}: {e}"));
+                if *source_plat != "facebook_probe" {
+                    error_count += 1;
+                    notes.push(format!("{name}: {e}"));
+                }
                 continue;
             }
         };
 
         let mut content = String::new();
         if let Err(e) = entry.read_to_string(&mut content) {
-            error_count += 1;
-            notes.push(format!("{name}: {e}"));
+            if *source_plat != "facebook_probe" {
+                error_count += 1;
+                notes.push(format!("{name}: {e}"));
+            }
             continue;
         }
 
-        match unwrap_ytd_json(&content) {
-            Ok(JsonValue::Array(items)) => {
-                let mut batch = Vec::new();
-                for (item_idx, item) in items.iter().enumerate() {
-                    match parse_archive_item(
-                        kind,
-                        item,
-                        item_idx,
-                        &started_at,
-                        account_username.as_deref(),
-                        account_display_name.as_deref(),
-                    ) {
-                        Some(ev) => batch.push(ev),
-                        None => skipped_count += 1,
+        if *source_plat == "x" {
+            let _ = app.emit(
+                "import_progress",
+                ImportProgress {
+                    run_id: run_id.clone(),
+                    stage: format!("Parsing {name}"),
+                    processed_files: idx,
+                    total_files,
+                    imported_count,
+                    skipped_count,
+                    duplicate_count,
+                },
+            );
+
+            match unwrap_ytd_json(&content) {
+                Ok(JsonValue::Array(items)) => {
+                    let mut batch = Vec::new();
+                    for (item_idx, item) in items.iter().enumerate() {
+                        match parse_archive_item(
+                            kind,
+                            item,
+                            item_idx,
+                            &started_at,
+                            account_username.as_deref(),
+                            account_display_name.as_deref(),
+                        ) {
+                            Some(ev) => batch.push(ev),
+                            None => skipped_count += 1,
+                        }
                     }
+                    for chunk in batch.chunks(1000) {
+                        let (ack, dups) = db.insert_events_tx(chunk)?;
+                        imported_count += ack.len() as i64;
+                        duplicate_count += dups.len() as i64;
+                    }
+                    notes.push(format!("Processed {name}"));
                 }
+                Ok(_) => {
+                    skipped_count += 1;
+                    notes.push(format!("{name}: Expected JSON array"));
+                }
+                Err(e) => {
+                    error_count += 1;
+                    notes.push(format!("{name}: {e}"));
+                }
+            }
+            continue;
+        }
+
+        match serde_json::from_str::<JsonValue>(&content) {
+            Ok(mut fb_json) => {
+                decode_fb_json_tree(&mut fb_json);
+                let resolved_kind = if *source_plat == "facebook" {
+                    Some(*kind)
+                } else {
+                    detect_fb_kind_from_json(&fb_json)
+                };
+                let Some(fb_kind) = resolved_kind else {
+                    continue;
+                };
+                if fb_kind == "account" {
+                    let (uname, dname) = extract_fb_account_info(&fb_json);
+                    if uname.is_some() {
+                        fb_account_username = uname;
+                    }
+                    if dname.is_some() {
+                        fb_account_display_name = dname;
+                    }
+                    continue;
+                }
+
+                let _ = app.emit(
+                    "import_progress",
+                    ImportProgress {
+                        run_id: run_id.clone(),
+                        stage: format!("Parsing {name}"),
+                        processed_files: idx,
+                        total_files,
+                        imported_count,
+                        skipped_count,
+                        duplicate_count,
+                    },
+                );
+
+                let (batch, file_skipped) = parse_facebook_archive_json(
+                    fb_kind,
+                    &fb_json,
+                    &started_at,
+                    fb_account_username.as_deref(),
+                    fb_account_display_name.as_deref(),
+                );
+                skipped_count += file_skipped as i64;
                 for chunk in batch.chunks(1000) {
                     let (ack, dups) = db.insert_events_tx(chunk)?;
                     imported_count += ack.len() as i64;
@@ -2507,13 +2605,11 @@ pub fn import_archive_zip_file(
                 }
                 notes.push(format!("Processed {name}"));
             }
-            Ok(_) => {
-                skipped_count += 1;
-                notes.push(format!("{name}: Expected JSON array"));
-            }
             Err(e) => {
-                error_count += 1;
-                notes.push(format!("{name}: {e}"));
+                if *source_plat == "facebook" {
+                    error_count += 1;
+                    notes.push(format!("{name}: {e}"));
+                }
             }
         }
     }
@@ -2558,7 +2654,16 @@ pub fn import_archive_zip_file(
 
 fn classify_archive_entry(path: &str) -> Option<&'static str> {
     let file = path.replace('\\', "/");
-    let base = file.split('/').last()?.to_ascii_lowercase();
+    let lower = file.to_ascii_lowercase();
+    if lower.contains("your_facebook_activity/")
+        || lower.contains("connections/")
+        || lower.contains("followers_and_following/")
+        || lower.contains("following_and_followers/")
+        || lower.contains("saved_items_and_collections/")
+    {
+        return None;
+    }
+    let base = lower.split('/').last()?;
     if !(base.ends_with(".js") || base.ends_with(".json")) {
         return None;
     }
@@ -2571,6 +2676,943 @@ fn classify_archive_entry(path: &str) -> Option<&'static str> {
         "account" => Some("account"),
         _ => None,
     }
+}
+
+fn fnv1a_hash(input: &str) -> String {
+    let mut h: u32 = 2166136261;
+    for b in input.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    format!("{h:08x}")
+}
+
+fn decode_fb_mojibake(value: &str) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    let mut has_high = false;
+    let mut bytes = Vec::with_capacity(value.len());
+    for ch in value.chars() {
+        let code = ch as u32;
+        if code > 0xff {
+            return value.to_string();
+        }
+        if code >= 0x80 {
+            has_high = true;
+        }
+        bytes.push(code as u8);
+    }
+    if !has_high {
+        return value.to_string();
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| value.to_string())
+}
+
+fn decode_fb_json_tree(val: &mut JsonValue) {
+    match val {
+        JsonValue::String(s) => {
+            *s = decode_fb_mojibake(s);
+        }
+        JsonValue::Array(arr) => {
+            for item in arr {
+                decode_fb_json_tree(item);
+            }
+        }
+        JsonValue::Object(map) => {
+            let old = std::mem::take(map);
+            for (k, mut v) in old {
+                decode_fb_json_tree(&mut v);
+                map.insert(decode_fb_mojibake(&k), v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_fb_reaction_label(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    for name in ["like", "love", "care", "haha", "wow", "sad", "angry"] {
+        if lower == name || lower.contains(name) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn fb_unix_to_iso(val: Option<&JsonValue>) -> Option<String> {
+    let v = val?;
+    if let Some(num) = v.as_i64() {
+        if num > 0 {
+            let ms = if num > 1_000_000_000_000 { num } else { num * 1000 };
+            return chrono::DateTime::from_timestamp_millis(ms).map(|d| d.to_rfc3339());
+        }
+    } else if let Some(num) = v.as_f64() {
+        if num.is_finite() && num > 0.0 {
+            let ms = if num > 1e12 { num as i64 } else { (num * 1000.0) as i64 };
+            return chrono::DateTime::from_timestamp_millis(ms).map(|d| d.to_rfc3339());
+        }
+    } else if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if let Ok(num) = trimmed.parse::<i64>() {
+            if num > 0 {
+                let ms = if num > 1_000_000_000_000 { num } else { num * 1000 };
+                return chrono::DateTime::from_timestamp_millis(ms).map(|d| d.to_rfc3339());
+            }
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+            return Some(dt.to_rfc3339());
+        }
+    }
+    None
+}
+
+fn is_fb_reserved_segment(seg: &str) -> bool {
+    matches!(
+        seg.to_ascii_lowercase().as_str(),
+        "watch"
+            | "reel"
+            | "reels"
+            | "photo"
+            | "photos"
+            | "videos"
+            | "permalink.php"
+            | "story.php"
+            | "profile.php"
+            | "groups"
+            | "pages"
+            | "events"
+            | "saved"
+            | "bookmarks"
+            | "friends"
+            | "following"
+            | "marketplace"
+            | "gaming"
+            | "stories"
+            | "share"
+            | "sharer.php"
+            | "allactivity"
+            | "hashtag"
+            | "search"
+    )
+}
+
+fn parse_facebook_url_rs(href: &str) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    let trimmed = href.trim();
+    if trimmed.is_empty() {
+        return (None, None, None, None);
+    }
+
+    let without_hash = trimmed.split('#').next().unwrap_or(trimmed);
+    let rest = if let Some(r) = without_hash.strip_prefix("https://") {
+        r
+    } else if let Some(r) = without_hash.strip_prefix("http://") {
+        r
+    } else if without_hash.starts_with('/') {
+        let clean_path = without_hash.trim_end_matches('/');
+        return parse_facebook_path_query(clean_path);
+    } else {
+        return (None, None, None, None);
+    };
+
+    let (host, path_and_query) = match rest.find(['/', '?']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "l.facebook.com" || host_lower == "lm.facebook.com" {
+        return (None, None, None, None);
+    }
+    if !(host_lower == "facebook.com"
+        || host_lower.ends_with(".facebook.com")
+        || host_lower == "fb.com"
+        || host_lower == "www.fb.com")
+    {
+        return (None, None, None, None);
+    }
+
+    parse_facebook_path_query(path_and_query)
+}
+
+fn parse_facebook_path_query(path_and_query: &str) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    let (raw_path, raw_query) = match path_and_query.find('?') {
+        Some(idx) => (&path_and_query[..idx], &path_and_query[idx + 1..]),
+        None => (path_and_query, ""),
+    };
+    let mut pathname = raw_path.trim_end_matches('/').to_string();
+    if pathname.is_empty() {
+        pathname = "/".to_string();
+    } else if !pathname.starts_with('/') {
+        pathname.insert(0, '/');
+    }
+
+    let kept_keys = [
+        "story_fbid",
+        "fbid",
+        "v",
+        "id",
+        "set",
+        "comment_id",
+        "reply_comment_id",
+        "multi_permalinks",
+    ];
+    let mut query_map: HashMap<&str, String> = HashMap::new();
+    let mut clean_pairs = Vec::new();
+    for pair in raw_query.split('&').filter(|p| !p.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            if let Some(matched) = kept_keys.iter().copied().find(|allowed| *allowed == k) {
+                if !v.is_empty() && !query_map.contains_key(matched) {
+                    query_map.insert(matched, v.to_string());
+                }
+            }
+        }
+    }
+    for k in kept_keys {
+        if let Some(v) = query_map.get(k) {
+            clean_pairs.push(format!("{k}={v}"));
+        }
+    }
+    let clean_url = if clean_pairs.is_empty() {
+        format!("https://www.facebook.com{pathname}")
+    } else {
+        format!("https://www.facebook.com{pathname}?{}", clean_pairs.join("&"))
+    };
+
+    let segments: Vec<&str> = pathname.split('/').filter(|s| !s.is_empty()).collect();
+    let mut post_id: Option<String> = None;
+    let mut author_handle: Option<String> = None;
+    let mut target_kind: Option<String> = None;
+
+    if let Some(sf) = query_map.get("story_fbid") {
+        post_id = Some(sf.clone());
+        target_kind = Some("post".to_string());
+    } else if let Some(fbid) = query_map.get("fbid") {
+        post_id = Some(fbid.clone());
+        target_kind = Some(if pathname.contains("photo") { "photo" } else { "post" }.to_string());
+    } else if let Some(v) = query_map.get("v") {
+        if pathname == "/watch" || pathname == "/video.php" {
+            post_id = Some(v.clone());
+            target_kind = Some("video".to_string());
+        }
+    } else if segments.len() >= 2 && segments[0] == "reel" {
+        post_id = Some(segments[1].to_string());
+        target_kind = Some("reel".to_string());
+    } else if segments.len() >= 4
+        && segments[0] == "groups"
+        && (segments[2] == "posts" || segments[2] == "permalink")
+    {
+        post_id = Some(segments[3].to_string());
+        author_handle = Some(format!("groups/{}", segments[1]));
+        target_kind = Some("group_post".to_string());
+    } else if segments.len() >= 3 && (segments[1] == "posts" || segments[1] == "videos") {
+        if !is_fb_reserved_segment(segments[0]) {
+            author_handle = Some(segments[0].to_string());
+        }
+        post_id = Some(segments[2].to_string());
+        target_kind = Some(if segments[1] == "videos" { "video" } else { "post" }.to_string());
+    } else if segments.len() >= 3
+        && segments[0] == "share"
+        && matches!(segments[1], "p" | "r" | "v")
+    {
+        post_id = Some(segments[2].to_string());
+        target_kind = Some(match segments[1] {
+            "r" => "reel",
+            "v" => "video",
+            _ => "post",
+        }.to_string());
+    } else if segments.len() >= 3 && segments[1] == "photos" {
+        if !is_fb_reserved_segment(segments[0]) {
+            author_handle = Some(segments[0].to_string());
+        }
+        post_id = segments.last().map(|s| (*s).to_string());
+        target_kind = Some("photo".to_string());
+    } else if segments.len() == 1 && !is_fb_reserved_segment(segments[0]) {
+        author_handle = Some(segments[0].to_string());
+        target_kind = Some("page".to_string());
+    } else if pathname == "/profile.php" {
+        if let Some(pid) = query_map.get("id") {
+            author_handle = Some(pid.clone());
+            target_kind = Some("page".to_string());
+        }
+    }
+
+    if let Some(cid) = query_map.get("reply_comment_id").or_else(|| query_map.get("comment_id")) {
+        if let Some(pid) = post_id.as_mut() {
+            pid.push('#');
+            pid.push_str(cid);
+        }
+    }
+
+    (post_id, Some(clean_url), author_handle, target_kind)
+}
+
+fn strip_fb_numeric_suffix(stem: &str) -> &str {
+    if let Some((prefix, suffix)) = stem.rsplit_once('_') {
+        if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+            return prefix;
+        }
+    }
+    stem
+}
+
+fn classify_facebook_archive_entry(path: &str) -> Option<&'static str> {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    let base = normalized.split('/').last()?;
+    if !base.ends_with(".json") {
+        return None;
+    }
+    let stem = base.trim_end_matches(".json");
+    let prefix = strip_fb_numeric_suffix(stem);
+    let in_fb_tree = normalized.contains("your_facebook_activity/")
+        || normalized.contains("connections/")
+        || normalized.contains("personal_information/")
+        || normalized.contains("likes_and_reactions/")
+        || normalized.contains("comments_and_reactions/")
+        || normalized.contains("saved_items_and_collections/")
+        || normalized.contains("followers_and_following/")
+        || normalized.contains("following_and_followers/");
+
+    if matches!(prefix, "profile_information" | "personal_information") {
+        return Some("account");
+    }
+    if matches!(
+        prefix,
+        "likes_and_reactions"
+            | "posts_and_comments"
+            | "comments_and_reactions"
+            | "pages"
+            | "pages_you_ve_liked"
+            | "liked_pages"
+            | "reactions"
+    ) {
+        return Some("like");
+    }
+    if matches!(prefix, "saved_items" | "saved_items_and_collections") {
+        return Some("bookmark");
+    }
+    if matches!(
+        prefix,
+        "who_you_follow"
+            | "pages_followed"
+            | "pages_and_profiles_you_follow"
+            | "followers_and_following"
+            | "following_and_followers"
+    ) || (in_fb_tree && prefix == "following")
+    {
+        return Some("follow");
+    }
+    if matches!(prefix, "post_comments" | "group_comments" | "comments") {
+        return Some("comment");
+    }
+    if in_fb_tree {
+        if stem.contains("saved") {
+            return Some("bookmark");
+        }
+        if stem.contains("reaction") || stem.contains("like") {
+            return Some("like");
+        }
+        if stem.contains("follow") {
+            return Some("follow");
+        }
+        if stem.contains("comment") {
+            return Some("comment");
+        }
+    }
+    None
+}
+
+fn detect_fb_kind_from_json(val: &JsonValue) -> Option<&'static str> {
+    if let Some(obj) = val.as_object() {
+        if obj.contains_key("reactions_v2")
+            || obj.contains_key("likes_and_reactions")
+            || obj.contains_key("page_likes_v2")
+            || obj.contains_key("liked_pages_v2")
+            || obj.contains_key("reactions")
+        {
+            return Some("like");
+        }
+        if obj.contains_key("saves_v2")
+            || obj.contains_key("saved_items_v2")
+            || obj.contains_key("saved_items")
+            || obj.contains_key("saved_collections")
+        {
+            return Some("bookmark");
+        }
+        if obj.contains_key("following_v2") || obj.contains_key("pages_followed_v2") {
+            return Some("follow");
+        }
+        if let Some(arr) = obj.get("following").and_then(|v| v.as_array()) {
+            let is_x = arr
+                .first()
+                .and_then(|v| v.as_object())
+                .map(|m| m.contains_key("following") || m.contains_key("accountId"))
+                .unwrap_or(false);
+            if !is_x {
+                return Some("follow");
+            }
+        }
+        if obj.contains_key("comments_v2")
+            || obj.contains_key("group_comments_v2")
+            || obj.contains_key("comments")
+        {
+            return Some("comment");
+        }
+        if obj.contains_key("profile_v2") || obj.contains_key("profile_information_v2") {
+            return Some("account");
+        }
+    } else if let Some(arr) = val.as_array() {
+        if let Some(sample) = arr.iter().find_map(|v| v.as_object()) {
+            if let Some(lv) = sample.get("label_values") {
+                let s = lv.to_string().to_ascii_lowercase();
+                if s.contains("reaction") || s.contains("\"liked\"") {
+                    return Some("like");
+                }
+                if s.contains("saved") {
+                    return Some("bookmark");
+                }
+                if s.contains("comment") {
+                    return Some("comment");
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_fb_label_values(val: &JsonValue, out: &mut Vec<(String, String, Option<String>)>) {
+    match val {
+        JsonValue::Array(arr) => {
+            for item in arr {
+                collect_fb_label_values(item, out);
+            }
+        }
+        JsonValue::Object(map) => {
+            if let Some(label) = map.get("label").and_then(|v| v.as_str()) {
+                let value = map
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let href = map
+                    .get("href")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .or_else(|| {
+                        if value.starts_with("http://") || value.starts_with("https://") {
+                            Some(value.clone())
+                        } else {
+                            None
+                        }
+                    });
+                if !value.is_empty() || href.is_some() {
+                    out.push((label.trim().to_ascii_lowercase(), value, href));
+                }
+            }
+            if let Some(d) = map.get("dict") {
+                collect_fb_label_values(d, out);
+            }
+            if let Some(v) = map.get("vec") {
+                collect_fb_label_values(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_fb_account_info(val: &JsonValue) -> (Option<String>, Option<String>) {
+    let root = if let Some(arr) = val.as_array() {
+        arr.first().unwrap_or(val)
+    } else {
+        val
+    };
+    let profile = root
+        .get("profile_v2")
+        .or_else(|| root.get("profile_information_v2"))
+        .unwrap_or(root);
+    let full_name = profile
+        .get("name")
+        .and_then(|n| n.get("full_name"))
+        .and_then(|v| v.as_str())
+        .or_else(|| profile.get("full_name").and_then(|v| v.as_str()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let username = profile
+        .get("username")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            profile
+                .get("profile_uri")
+                .and_then(|v| v.as_str())
+                .and_then(|u| parse_facebook_url_rs(u).2)
+        });
+    (username, full_name)
+}
+
+fn first_fb_url_from_item(
+    item: &serde_json::Map<String, JsonValue>,
+    pairs: &[(String, String, Option<String>)],
+) -> Option<String> {
+    for k in ["uri", "url", "href", "permalink"] {
+        if let Some(s) = item.get(k).and_then(|v| v.as_str()) {
+            let t = s.trim();
+            if t.starts_with("http://") || t.starts_with("https://") {
+                return Some(t.to_string());
+            }
+        }
+    }
+    if let Some(atts) = item.get("attachments").and_then(|v| v.as_array()) {
+        for att in atts {
+            if let Some(data) = att.get("data").and_then(|v| v.as_array()) {
+                for d in data {
+                    if let Some(u) = d
+                        .get("external_context")
+                        .and_then(|e| e.get("url"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let t = u.trim();
+                        if t.starts_with("http://") || t.starts_with("https://") {
+                            return Some(t.to_string());
+                        }
+                    }
+                    if let Some(u) = d.get("uri").and_then(|v| v.as_str()) {
+                        let t = u.trim();
+                        if t.starts_with("http://") || t.starts_with("https://") {
+                            return Some(t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pairs
+        .iter()
+        .find_map(|(_, _, h)| h.as_ref().filter(|u| !u.contains("/l.php?")).cloned())
+        .or_else(|| pairs.iter().find_map(|(_, _, h)| h.clone()))
+}
+
+fn extract_fb_target_author_from_title(title: Option<&str>) -> Option<String> {
+    let t = title?;
+    let lower = t.to_ascii_lowercase();
+    for pat in [" by ", " from ", " to "] {
+        if let Some(idx) = lower.find(pat) {
+            let rest = &t[idx + pat.len()..];
+            let end_idx = ["'s", "’s", ".", "\n"]
+                .iter()
+                .filter_map(|delim| rest.find(delim))
+                .min()
+                .unwrap_or(rest.len());
+            let candidate = rest[..end_idx].trim();
+            if !candidate.is_empty()
+                && !candidate.eq_ignore_ascii_case("a")
+                && !candidate.eq_ignore_ascii_case("an")
+            {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_facebook_archive_json(
+    kind: &str,
+    val: &JsonValue,
+    captured_at: &str,
+    account_username: Option<&str>,
+    account_display_name: Option<&str>,
+) -> (Vec<ActivityEvent>, usize) {
+    let empty_vec: Vec<JsonValue> = Vec::new();
+    let items: &[JsonValue] = if let Some(arr) = val.as_array() {
+        arr
+    } else if let Some(obj) = val.as_object() {
+        obj.values()
+            .find_map(|v| v.as_array())
+            .map(|v| v.as_slice())
+            .unwrap_or(&empty_vec)
+    } else {
+        &empty_vec
+    };
+
+    let mut events = Vec::new();
+    let mut skipped = 0usize;
+
+    for (idx, raw_item) in items.iter().enumerate() {
+        let Some(item) = raw_item.as_object() else {
+            skipped += 1;
+            continue;
+        };
+        let mut pairs = Vec::new();
+        if let Some(lv) = item.get("label_values") {
+            collect_fb_label_values(lv, &mut pairs);
+        }
+
+        let raw_ts = item
+            .get("timestamp")
+            .or_else(|| item.get("stash_time"))
+            .or_else(|| {
+                item.get("data")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|d| d.get("comment"))
+                    .and_then(|c| c.get("timestamp"))
+            });
+        let activity_at = fb_unix_to_iso(raw_ts);
+        let raw_title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                pairs
+                    .iter()
+                    .find(|(l, _, _)| l.contains("title") || l == "name")
+                    .map(|(_, v, _)| v.clone())
+                    .filter(|s| !s.is_empty())
+            });
+        let raw_url = first_fb_url_from_item(item, &pairs);
+        let (post_id, clean_url, author_handle, target_kind) = raw_url
+            .as_deref()
+            .map(parse_facebook_url_rs)
+            .unwrap_or((None, None, None, None));
+
+        if kind == "follow" {
+            let raw_name = item
+                .get("name")
+                .or_else(|| item.get("value"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    pairs
+                        .iter()
+                        .find(|(l, _, _)| l == "name" || l.contains("profile") || l.contains("page"))
+                        .map(|(_, v, _)| v.clone())
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| raw_title.clone());
+            let target_username = author_handle.clone().or_else(|| {
+                raw_name
+                    .as_deref()
+                    .map(|n| n.split_whitespace().collect::<String>())
+                    .filter(|s| !s.is_empty())
+            });
+            let target_url = clean_url.clone().or_else(|| raw_url.clone()).or_else(|| {
+                target_username.as_deref().map(|u| {
+                    if u.len() >= 5 && u.chars().all(|c| c.is_ascii_digit()) {
+                        format!("https://www.facebook.com/profile.php?id={u}")
+                    } else {
+                        format!("https://www.facebook.com/{u}")
+                    }
+                })
+            });
+            if target_username.is_none() && target_url.is_none() && raw_name.is_none() {
+                skipped += 1;
+                continue;
+            }
+            let key_seed = target_username
+                .as_deref()
+                .map(|u| u.to_ascii_lowercase())
+                .unwrap_or_else(|| {
+                    fnv1a_hash(&format!(
+                        "{}:{}:{idx}",
+                        raw_name.as_deref().unwrap_or(""),
+                        target_url.as_deref().unwrap_or("")
+                    ))
+                });
+            let id_hash = fnv1a_hash(&format!(
+                "{key_seed}:{}",
+                activity_at.as_deref().unwrap_or(&idx.to_string())
+            ));
+            events.push(ActivityEvent {
+                id: format!("arch_fb_follow_{id_hash}"),
+                platform: "facebook".to_string(),
+                event_type: "follow".to_string(),
+                source_origin: "archive_import".to_string(),
+                account_username: account_username.map(str::to_string),
+                account_display_name: account_display_name.map(str::to_string),
+                post_id: None,
+                post_url: None,
+                post_text: None,
+                post_author_handle: None,
+                post_author_name: None,
+                target_username: target_username.clone(),
+                target_display_name: raw_name.or(target_username),
+                target_url,
+                activity_at,
+                captured_at: captured_at.to_string(),
+                source_browser: Some("facebook_archive".to_string()),
+                dedupe_key: format!("archive:facebook:follow:user:{key_seed}"),
+                raw_meta: Some("{\"platform\":\"facebook\",\"targetKind\":\"page\"}".to_string()),
+            });
+            continue;
+        }
+
+        if kind == "comment" {
+            let mut comment_text: Option<String> = None;
+            let mut author_name: Option<String> = None;
+            if let Some(data_arr) = item.get("data").and_then(|v| v.as_array()) {
+                for entry in data_arr {
+                    if let Some(c) = entry.get("comment") {
+                        if let Some(s) = c.as_str() {
+                            if !s.trim().is_empty() {
+                                comment_text = Some(s.trim().to_string());
+                            }
+                        } else if let Some(obj) = c.as_object() {
+                            if let Some(s) = obj.get("comment").and_then(|v| v.as_str()) {
+                                if !s.trim().is_empty() {
+                                    comment_text = Some(s.trim().to_string());
+                                }
+                            }
+                            if author_name.is_none() {
+                                if let Some(a) = obj.get("author").and_then(|v| v.as_str()) {
+                                    if !a.trim().is_empty() {
+                                        author_name = Some(a.trim().to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if author_name.is_none() {
+                        if let Some(a) = entry.get("author").and_then(|v| v.as_str()) {
+                            if !a.trim().is_empty() {
+                                author_name = Some(a.trim().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if comment_text.is_none() {
+                comment_text = pairs
+                    .iter()
+                    .find(|(l, v, _)| l.contains("comment") && !l.contains("url") && !v.is_empty())
+                    .map(|(_, v, _)| v.clone())
+                    .or_else(|| {
+                        item.get("comment")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| raw_title.clone());
+            }
+            let post_url = clean_url.clone().or_else(|| raw_url.clone());
+            if comment_text.is_none() && post_url.is_none() {
+                skipped += 1;
+                continue;
+            }
+            let key_target = post_id
+                .as_deref()
+                .or(post_url.as_deref())
+                .unwrap_or("post");
+            let sig_hash = fnv1a_hash(&format!(
+                "{key_target}:{}",
+                comment_text.as_deref().unwrap_or("")
+            ));
+            let dedupe_key = format!("archive:facebook:comment:{key_target}:{sig_hash}");
+            events.push(ActivityEvent {
+                id: format!("arch_fb_comment_{sig_hash}"),
+                platform: "facebook".to_string(),
+                event_type: "comment".to_string(),
+                source_origin: "archive_import".to_string(),
+                account_username: account_username.map(str::to_string),
+                account_display_name: author_name.or_else(|| account_display_name.map(str::to_string)),
+                post_id,
+                post_url,
+                post_text: comment_text,
+                post_author_handle: author_handle,
+                post_author_name: extract_fb_target_author_from_title(raw_title.as_deref()),
+                target_username: None,
+                target_display_name: None,
+                target_url: None,
+                activity_at,
+                captured_at: captured_at.to_string(),
+                source_browser: Some("facebook_archive".to_string()),
+                dedupe_key,
+                raw_meta: Some("{\"platform\":\"facebook\",\"targetKind\":\"comment\"}".to_string()),
+            });
+            continue;
+        }
+
+        if kind == "bookmark" {
+            let save_text = raw_title.clone().or_else(|| {
+                pairs
+                    .iter()
+                    .find(|(l, v, _)| (l.contains("description") || l.contains("text")) && !v.is_empty())
+                    .map(|(_, v, _)| v.clone())
+            });
+            let post_url = clean_url.clone().or_else(|| raw_url.clone());
+            if post_id.is_none() && post_url.is_none() && save_text.is_none() {
+                skipped += 1;
+                continue;
+            }
+            let key_part = if let Some(pid) = post_id.as_deref() {
+                format!("post:{pid}")
+            } else if let Some(u) = post_url.as_deref() {
+                format!("url:{}", u.to_ascii_lowercase())
+            } else {
+                format!(
+                    "raw:{}",
+                    fnv1a_hash(&format!(
+                        "{}:{}",
+                        save_text.as_deref().unwrap_or(""),
+                        activity_at.as_deref().unwrap_or(&idx.to_string())
+                    ))
+                )
+            };
+            let tk = target_kind.unwrap_or_else(|| "post".to_string());
+            events.push(ActivityEvent {
+                id: format!("arch_fb_bm_{}", fnv1a_hash(&key_part)),
+                platform: "facebook".to_string(),
+                event_type: "bookmark".to_string(),
+                source_origin: "archive_import".to_string(),
+                account_username: account_username.map(str::to_string),
+                account_display_name: account_display_name.map(str::to_string),
+                post_id,
+                post_url,
+                post_text: save_text,
+                post_author_handle: author_handle,
+                post_author_name: extract_fb_target_author_from_title(raw_title.as_deref()),
+                target_username: None,
+                target_display_name: None,
+                target_url: None,
+                activity_at,
+                captured_at: captured_at.to_string(),
+                source_browser: Some("facebook_archive".to_string()),
+                dedupe_key: format!("archive:facebook:bookmark:{key_part}"),
+                raw_meta: Some(
+                    serde_json::json!({
+                        "platform": "facebook",
+                        "targetKind": tk,
+                    })
+                    .to_string(),
+                ),
+            });
+            continue;
+        }
+
+        // kind == "like"
+        let mut reaction_type = "like";
+        let mut actor_name: Option<String> = None;
+        let mut data_title = raw_title.clone();
+        if let Some(data_arr) = item.get("data").and_then(|v| v.as_array()) {
+            for entry in data_arr {
+                if let Some(r_node) = entry.get("reaction") {
+                    if let Some(s) = r_node.as_str() {
+                        if let Some(r) = normalize_fb_reaction_label(s) {
+                            reaction_type = r;
+                        }
+                    } else if let Some(obj) = r_node.as_object() {
+                        if let Some(s) = obj.get("reaction").and_then(|v| v.as_str()) {
+                            if let Some(r) = normalize_fb_reaction_label(s) {
+                                reaction_type = r;
+                            }
+                        }
+                        if actor_name.is_none() {
+                            if let Some(a) = obj.get("actor").and_then(|v| v.as_str()) {
+                                if !a.trim().is_empty() {
+                                    actor_name = Some(a.trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if actor_name.is_none() {
+                    if let Some(a) = entry.get("actor").and_then(|v| v.as_str()) {
+                        if !a.trim().is_empty() {
+                            actor_name = Some(a.trim().to_string());
+                        }
+                    }
+                }
+                if data_title.is_none() {
+                    if let Some(t) = entry
+                        .get("title")
+                        .or_else(|| entry.get("name"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if !t.trim().is_empty() {
+                            data_title = Some(t.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, val, _)) = pairs.iter().find(|(l, _, _)| l.contains("reaction")) {
+            if let Some(r) = normalize_fb_reaction_label(val) {
+                reaction_type = r;
+            }
+        } else if let Some(t) = data_title.as_deref() {
+            let t_lower = t.to_ascii_lowercase();
+            for r in ["love", "care", "haha", "wow", "sad", "angry"] {
+                if t_lower.contains(&format!("reacted {r}")) {
+                    reaction_type = r;
+                    break;
+                }
+            }
+        }
+
+        let page_name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let post_text = data_title.clone().or_else(|| page_name.clone());
+        let post_url = clean_url.or(raw_url);
+        if post_id.is_none() && post_url.is_none() && post_text.is_none() {
+            skipped += 1;
+            continue;
+        }
+        let key_part = if let Some(pid) = post_id.as_deref() {
+            format!("post:{pid}")
+        } else if let Some(u) = post_url.as_deref() {
+            format!("url:{}", u.to_ascii_lowercase())
+        } else {
+            format!(
+                "raw:{}",
+                fnv1a_hash(&format!(
+                    "{}:{}",
+                    post_text.as_deref().unwrap_or(""),
+                    activity_at.as_deref().unwrap_or(&idx.to_string())
+                ))
+            )
+        };
+        let tk = target_kind.unwrap_or_else(|| "post".to_string());
+        let post_author_name =
+            extract_fb_target_author_from_title(data_title.as_deref()).or(page_name);
+
+        events.push(ActivityEvent {
+            id: format!("arch_fb_like_{}", fnv1a_hash(&key_part)),
+            platform: "facebook".to_string(),
+            event_type: "like".to_string(),
+            source_origin: "archive_import".to_string(),
+            account_username: account_username.map(str::to_string),
+            account_display_name: actor_name.or_else(|| account_display_name.map(str::to_string)),
+            post_id,
+            post_url,
+            post_text,
+            post_author_handle: author_handle,
+            post_author_name,
+            target_username: None,
+            target_display_name: None,
+            target_url: None,
+            activity_at,
+            captured_at: captured_at.to_string(),
+            source_browser: Some("facebook_archive".to_string()),
+            dedupe_key: format!("archive:facebook:like:{key_part}"),
+            raw_meta: Some(
+                serde_json::json!({
+                    "platform": "facebook",
+                    "reactionType": reaction_type,
+                    "targetKind": tk,
+                })
+                .to_string(),
+            ),
+        });
+    }
+
+    (events, skipped)
 }
 
 fn unwrap_ytd_json(raw: &str) -> Result<JsonValue, String> {
@@ -2806,18 +3848,20 @@ fn build_filter_clause(filter: &ActivityFilter, use_fts: bool) -> (String, Vec<V
     let q = filter.search.trim().to_ascii_lowercase();
     if !q.is_empty() {
         if let Some(fts_query) = use_fts.then(|| build_fts_match_query(&q)).flatten() {
+            let pat = format!("%{q}%");
             clauses.push(
-                "activities.rowid IN (SELECT rowid FROM activities_fts WHERE activities_fts MATCH ?)"
+                "(activities.rowid IN (SELECT rowid FROM activities_fts WHERE activities_fts MATCH ?) OR LOWER(COALESCE(raw_meta,'')) LIKE ?)"
                     .to_string(),
             );
             values.push(Value::Text(fts_query));
+            values.push(Value::Text(pat));
         } else {
             let pat = format!("%{q}%");
             clauses.push(
-                "(LOWER(COALESCE(post_text,'')) LIKE ? OR LOWER(COALESCE(post_author_handle,'')) LIKE ? OR LOWER(COALESCE(target_username,'')) LIKE ? OR LOWER(COALESCE(post_id,'')) LIKE ? OR LOWER(event_type) LIKE ? OR LOWER(COALESCE(platform,'x')) LIKE ?)"
+                "(LOWER(COALESCE(post_text,'')) LIKE ? OR LOWER(COALESCE(post_author_handle,'')) LIKE ? OR LOWER(COALESCE(target_username,'')) LIKE ? OR LOWER(COALESCE(post_id,'')) LIKE ? OR LOWER(event_type) LIKE ? OR LOWER(COALESCE(platform,'x')) LIKE ? OR LOWER(COALESCE(raw_meta,'')) LIKE ?)"
                     .to_string(),
             );
-            for _ in 0..6 {
+            for _ in 0..7 {
                 values.push(Value::Text(pat.clone()));
             }
         }
@@ -3031,8 +4075,13 @@ fn table_has_column(conn: &Connection, table: &str, col_name: &str) -> Result<bo
 
 fn normalize_platform(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed == "twitter" || trimmed == "x.com" || trimmed == "twitter.com" {
         "x".to_string()
+    } else if matches!(
+        trimmed.as_str(),
+        "fb" | "fb.com" | "www.fb.com" | "facebook.com" | "www.facebook.com" | "web.facebook.com" | "m.facebook.com" | "mbasic.facebook.com"
+    ) {
+        "facebook".to_string()
     } else {
         trimmed.chars().take(32).collect()
     }
@@ -3465,6 +4514,12 @@ fn extract_target_handle_for_dedupe(
             return Some(h.to_ascii_lowercase());
         }
     }
+    if platform == "facebook" {
+        let (_, _, handle, _) = parse_facebook_url_rs(url);
+        if let Some(h) = handle {
+            return Some(h.to_ascii_lowercase());
+        }
+    }
     let without_query = url.split(['?', '#']).next().unwrap_or(url).trim_end_matches('/');
     let seg = without_query.rsplit('/').next()?.trim().trim_start_matches('@').to_ascii_lowercase();
     if seg.is_empty() {
@@ -3533,6 +4588,17 @@ fn build_canonical_dedupe_key(
                 normalize_x_backfill_url(None, post_url, post_author_handle)
                     .map(|u| format!("url:{}", u.to_ascii_lowercase()))
             })
+    } else if norm_platform == "facebook" {
+        let fb_parsed = post_url.map(parse_facebook_url_rs);
+        let fb_pid = fb_parsed.as_ref().and_then(|(pid, _, _, _)| pid.clone());
+        let fb_url = fb_parsed.and_then(|(_, u, _, _)| u);
+        post_id
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .or_else(|| fb_pid.map(|s| s.to_ascii_lowercase()))
+            .map(|pid| format!("post:{pid}"))
+            .or_else(|| fb_url.map(|u| format!("url:{}", u.to_ascii_lowercase())))
+            .or_else(|| post_url.and_then(normalize_generic_post_url).map(|u| format!("url:{u}")))
     } else {
         post_id
             .map(|s| s.trim().to_ascii_lowercase())

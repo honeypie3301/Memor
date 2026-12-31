@@ -23,6 +23,8 @@ const SUPPORTED_TAB_URLS = [
   'https://twitter.com/*',
   'https://bsky.app/*',
   'https://www.youtube.com/*',
+  'https://www.facebook.com/*',
+  'https://web.facebook.com/*',
 ];
 const X_TAB_URLS = ['https://x.com/*', 'https://twitter.com/*'];
 
@@ -31,7 +33,7 @@ let resyncRequested = false;
 let backfillInFlight = false;
 
 function getExtensionVersion() {
-  return chrome.runtime.getManifest?.()?.version || '1.0.6';
+  return chrome.runtime.getManifest?.()?.version || '1.0.7';
 }
 
 async function readStagedDefaults() {
@@ -821,7 +823,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (!tab?.id || !isSupportedPlatformUrl(tab.url)) {
         sendResponse({
           ok: false,
-          error: 'Open an X Likes, Bookmarks, Following, Bluesky, or YouTube tab first to run catch-up scan.',
+          error: 'Open an X Likes, Bookmarks, Following, Bluesky, YouTube, or Facebook tab first to run catch-up scan.',
         });
         return;
       }

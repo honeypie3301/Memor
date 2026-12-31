@@ -75,18 +75,22 @@ export function ImportView({ importRuns, progress, onImportComplete }: ImportVie
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-neutral-800 pb-4">
         <div>
           <h2 className="font-editorial text-2xl font-normal tracking-[-0.02em] text-white">
-            Import X Archive
+            Import Archive
           </h2>
           <p className="mt-1 text-xs text-neutral-400">
-            Import downloaded X account archive ZIP files or extracted{' '}
+            Import downloaded X or Facebook archive ZIPs, or extracted files such as{' '}
             <code className="font-mono text-[0.875em] px-1 py-0.5 border bg-neutral-900 text-neutral-100 border-neutral-800">
               like.js
             </code>{' '}
             /{' '}
             <code className="font-mono text-[0.875em] px-1 py-0.5 border bg-neutral-900 text-neutral-100 border-neutral-800">
-              following.js
+              likes_and_reactions.json
             </code>{' '}
-            files.
+            /{' '}
+            <code className="font-mono text-[0.875em] px-1 py-0.5 border bg-neutral-900 text-neutral-100 border-neutral-800">
+              saved_items.json
+            </code>
+            .
           </p>
         </div>
 
@@ -123,10 +127,10 @@ export function ImportView({ importRuns, progress, onImportComplete }: ImportVie
       >
         <Upload className="w-6 h-6 mx-auto text-neutral-400" strokeWidth={1.5} />
         <h3 className="mt-3 text-sm font-medium text-white">
-          {isDesktop ? 'Select X Archive ZIP File' : 'Drop X Archive ZIP or JS/JSON Files'}
+          {isDesktop ? 'Select X or Facebook Archive ZIP File' : 'Drop X or Facebook Archive ZIP or JSON/JS Files'}
         </h3>
         <p className="mt-1.5 text-xs text-neutral-400 max-w-lg mx-auto leading-relaxed">
-          Records are deduplicated against existing SQLite entries. Archive likes and follows do not include action dates in X exports, so their activity timestamp is preserved strictly as unknown.
+          Records are deduplicated against existing entries. Facebook exports keep original timestamps when present, while X archive likes and follows preserve unknown action dates strictly as unknown.
         </p>
 
         <div className="mt-5 flex justify-center">

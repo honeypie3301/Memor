@@ -27,6 +27,22 @@ export function registerSocialPlatform(platform: RegisteredSocialPlatform): void
   platformRegistry.set(key, existing ? { ...existing, ...platform } : platform);
 }
 
+export function normalizePlatformId(id: PlatformId | undefined | null): string {
+  const raw = (id || 'x').trim().toLowerCase();
+  if (!raw || raw === 'twitter') return 'x';
+  if (
+    raw === 'fb' ||
+    raw === 'fb.com' ||
+    raw === 'facebook.com' ||
+    raw === 'www.facebook.com' ||
+    raw === 'web.facebook.com' ||
+    raw === 'm.facebook.com'
+  ) {
+    return 'facebook';
+  }
+  return raw;
+}
+
 registerSocialPlatform({
   id: 'x',
   label: 'X (Twitter)',
@@ -64,17 +80,34 @@ registerSocialPlatform({
   ],
 });
 
+registerSocialPlatform({
+  id: 'facebook',
+  label: 'Facebook',
+  hostPatterns: ['https://www.facebook.com/*', 'https://web.facebook.com/*'],
+  archiveSupport: true,
+  liveExtensionSupport: true,
+  supportedEvents: [
+    'like',
+    'unlike',
+    'bookmark',
+    'unbookmark',
+    'follow',
+    'unfollow',
+    'comment',
+  ],
+});
+
 export function getRegisteredPlatforms(): RegisteredSocialPlatform[] {
   return Array.from(platformRegistry.values());
 }
 
 export function getSocialPlatform(id: PlatformId | undefined): RegisteredSocialPlatform | undefined {
   if (!id) return platformRegistry.get('x');
-  return platformRegistry.get(id.toLowerCase());
+  return platformRegistry.get(normalizePlatformId(id));
 }
 
 export function getPlatformLabel(id: PlatformId | undefined): string {
-  const key = (id || 'x').toLowerCase();
+  const key = normalizePlatformId(id);
   const found = platformRegistry.get(key);
   if (found) return found.label;
   return key.toUpperCase();
@@ -83,7 +116,7 @@ export function getPlatformLabel(id: PlatformId | undefined): string {
 export function collectPlatformOptions(events: ActivityEvent[]): Array<{ value: string; label: string }> {
   const seen = new Set<string>(getRegisteredPlatforms().map((p) => p.id));
   for (const ev of events) {
-    if (ev.platform) seen.add(ev.platform);
+    if (ev.platform) seen.add(normalizePlatformId(ev.platform));
   }
   return [
     { value: 'all', label: 'All Platforms' },

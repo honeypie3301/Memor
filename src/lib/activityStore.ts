@@ -5,6 +5,12 @@ import type {
   ActivityStats,
   DeduplicateResult,
 } from '../types/activity';
+import {
+  extractFacebookFollowTarget,
+  normalizeFacebookReaction,
+  parseFacebookUrl,
+} from './facebookUtils';
+import { normalizePlatformId } from './platforms/registry';
 
 export function getEffectiveTimestamp(event: ActivityEvent): string {
   return event.activityAt ?? event.capturedAt;
@@ -20,8 +26,12 @@ export function filterAndPaginateActivities(
   const dateToMs = filter.dateTo ? Date.parse(`${filter.dateTo}T23:59:59.999Z`) : null;
 
   const filtered = allEvents.filter((ev) => {
-    const evPlatform = ev.platform ?? 'x';
-    if (filter.platform && filter.platform !== 'all' && evPlatform !== filter.platform) {
+    const evPlatform = normalizePlatformId(ev.platform);
+    if (
+      filter.platform &&
+      filter.platform !== 'all' &&
+      evPlatform !== normalizePlatformId(filter.platform)
+    ) {
       return false;
     }
     if (filter.eventType !== 'all' && ev.eventType !== filter.eventType) {
@@ -50,6 +60,7 @@ export function filterAndPaginateActivities(
         .split(/\s+/)
         .map((t) => t.replace(/^@/, '').trim())
         .filter(Boolean);
+      const { reactionType } = parseRawMeta(ev.rawMeta);
       const haystack = [
         ev.postText,
         ev.postAuthorHandle,
@@ -61,6 +72,7 @@ export function filterAndPaginateActivities(
         ev.postUrl,
         ev.targetUrl,
         ev.eventType,
+        reactionType,
         evPlatform,
         ev.sourceBrowser,
       ]
@@ -205,19 +217,25 @@ export function getActivityDisplayText(ev: ActivityEvent): string {
 export function parseRawMeta(rawMeta: string | null | undefined): {
   hasMedia: boolean;
   quotedPostUrl: string | null;
+  reactionType: string | null;
 } {
-  if (!rawMeta) return { hasMedia: false, quotedPostUrl: null };
+  if (!rawMeta) return { hasMedia: false, quotedPostUrl: null, reactionType: null };
   try {
     const parsed = JSON.parse(rawMeta) as Record<string, unknown>;
+    const reactionType =
+      typeof parsed.reactionType === 'string'
+        ? normalizeFacebookReaction(parsed.reactionType) ?? (parsed.reactionType.trim().toLowerCase() || null)
+        : null;
     return {
       hasMedia: Boolean(parsed.hasMedia),
       quotedPostUrl:
         typeof parsed.quotedPostUrl === 'string' && parsed.quotedPostUrl.startsWith('http')
           ? parsed.quotedPostUrl
           : null,
+      reactionType,
     };
   } catch {
-    return { hasMedia: false, quotedPostUrl: null };
+    return { hasMedia: false, quotedPostUrl: null, reactionType: null };
   }
 }
 
@@ -474,6 +492,10 @@ function extractTargetHandleForDedupe(
   targetUsername: string | null | undefined,
   targetUrl: string | null | undefined
 ): string | null {
+  if (platform === 'facebook') {
+    const target = extractFacebookFollowTarget(targetUsername, targetUrl);
+    if (target.targetUsername) return target.targetUsername.toLowerCase();
+  }
   const direct = targetUsername?.trim().replace(/^@+/, '').toLowerCase();
   if (direct) return direct;
   const rawUrl = targetUrl?.trim();
@@ -495,8 +517,7 @@ function normalizeGenericPostUrl(url: string | null | undefined): string | null 
 }
 
 export function buildCanonicalActivityKey(ev: ActivityEvent): string {
-  const rawPlat = (ev.platform ?? 'x').trim().toLowerCase() || 'x';
-  const normPlatform = rawPlat === 'twitter' ? 'x' : rawPlat;
+  const normPlatform = normalizePlatformId(ev.platform);
   const normEvent = ev.eventType.trim().toLowerCase();
 
   if (normEvent === 'follow' || normEvent === 'unfollow') {
@@ -519,6 +540,17 @@ export function buildCanonicalActivityKey(ev: ActivityEvent): string {
     } else {
       const normUrl = normalizeXPostUrl(null, ev.postUrl, ev.postAuthorHandle);
       if (normUrl) postKey = `url:${normUrl.toLowerCase()}`;
+    }
+  } else if (normPlatform === 'facebook') {
+    const parsedUrl = parseFacebookUrl(ev.postUrl);
+    const fbId = ev.postId?.trim() || parsedUrl.postId;
+    if (fbId) {
+      postKey = `post:${fbId.toLowerCase()}`;
+    } else if (parsedUrl.postUrl) {
+      postKey = `url:${parsedUrl.postUrl.toLowerCase()}`;
+    } else {
+      const normUrl = normalizeGenericPostUrl(ev.postUrl);
+      if (normUrl) postKey = `url:${normUrl}`;
     }
   } else {
     if (ev.postId?.trim()) {
@@ -551,9 +583,7 @@ interface DedupeMeta {
 }
 
 function scoreEventForDedupe(ev: ActivityEvent): DedupeMeta {
-  const normPlat = ((ev.platform ?? 'x').trim().toLowerCase() || 'x') === 'twitter'
-    ? 'x'
-    : (ev.platform ?? 'x').trim().toLowerCase() || 'x';
+  const normPlat = normalizePlatformId(ev.platform);
   const hasActivityAt = Boolean(ev.activityAt && ev.activityAt.trim());
   const originRank =
     ev.sourceOrigin === 'live_extension' ? (ev.dedupeKey.startsWith('live:') ? 3 : 2) : 1;
@@ -599,9 +629,7 @@ function isBetterDedupeSurvivor(
 }
 
 function mergeDedupeMetadata(winner: DedupeMeta, donor: ActivityEvent): void {
-  const normPlat = ((winner.ev.platform ?? 'x').trim().toLowerCase() || 'x') === 'twitter'
-    ? 'x'
-    : (winner.ev.platform ?? 'x').trim().toLowerCase() || 'x';
+  const normPlat = normalizePlatformId(winner.ev.platform);
 
   if (
     isMissingCaptionForPlatform(normPlat, winner.ev.postText) &&

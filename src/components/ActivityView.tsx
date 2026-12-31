@@ -96,10 +96,13 @@ function formatDate(iso: string | null, compact = false): string {
   return (compact ? COMPACT_DATE_FMT : FULL_DATE_FMT).format(d);
 }
 
-function formatEventTypeLabel(ev: ActivityEvent): string {
+function formatEventTypeLabel(ev: ActivityEvent, reactionType?: string | null): string {
   if (ev.platform === 'youtube') {
     if (ev.eventType === 'follow') return 'subscribed';
     if (ev.eventType === 'unfollow') return 'unsubscribed';
+  }
+  if (ev.platform === 'facebook' && ev.eventType === 'like' && reactionType && reactionType !== 'like') {
+    return `like (${reactionType})`;
   }
   return ev.eventType;
 }
@@ -108,6 +111,7 @@ function getActorText(ev: ActivityEvent): string {
   const isFollow = ev.eventType === 'follow' || ev.eventType === 'unfollow';
   if (isFollow) return `@${ev.targetUsername ?? 'unknown'}`;
   if (ev.postAuthorHandle) return `@${ev.postAuthorHandle}`;
+  if (ev.postAuthorName) return ev.postAuthorName;
   if (ev.postId) return `#${ev.postId}`;
   return 'Unknown target';
 }
@@ -115,7 +119,7 @@ function getActorText(ev: ActivityEvent): string {
 interface PreparedActivity {
   ev: ActivityEvent;
   externalUrl: string | null;
-  meta: { hasMedia: boolean; quotedPostUrl: string | null };
+  meta: { hasMedia: boolean; quotedPostUrl: string | null; reactionType: string | null };
   actorText: string;
   bodyText: string;
   platformLabel: string;
@@ -548,18 +552,21 @@ export function ActivityView({
 
   const preparedItems = useMemo<PreparedActivity[]>(
     () =>
-      pageData.items.map((ev) => ({
-        ev,
-        externalUrl: ev.postUrl || ev.targetUrl,
-        meta: parseRawMeta(ev.rawMeta),
-        actorText: getActorText(ev),
-        bodyText: getActivityDisplayText(ev),
-        platformLabel: getPlatformLabel(ev.platform),
-        eventLabel: formatEventTypeLabel(ev),
-        compactEffectiveDate: formatDate(ev.activityAt ?? ev.capturedAt, true),
-        fullEffectiveDate: formatDate(ev.activityAt ?? ev.capturedAt, false),
-        compactCapturedDate: formatDate(ev.capturedAt, true),
-      })),
+      pageData.items.map((ev) => {
+        const meta = parseRawMeta(ev.rawMeta);
+        return {
+          ev,
+          externalUrl: ev.postUrl || ev.targetUrl,
+          meta,
+          actorText: getActorText(ev),
+          bodyText: getActivityDisplayText(ev),
+          platformLabel: getPlatformLabel(ev.platform),
+          eventLabel: formatEventTypeLabel(ev, meta.reactionType),
+          compactEffectiveDate: formatDate(ev.activityAt ?? ev.capturedAt, true),
+          fullEffectiveDate: formatDate(ev.activityAt ?? ev.capturedAt, false),
+          compactCapturedDate: formatDate(ev.capturedAt, true),
+        };
+      }),
     [pageData.items]
   );
 

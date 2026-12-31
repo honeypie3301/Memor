@@ -1,5 +1,5 @@
 (() => {
-  const OBSERVER_VERSION = '2026-12-30-e';
+  const OBSERVER_VERSION = '2026-12-31-fb4';
   const runtimeId = typeof chrome !== 'undefined' && chrome.runtime ? chrome.runtime.id || 'mock' : 'none';
   const guardKey = `${runtimeId}:${OBSERVER_VERSION}`;
   if (window.__memorSightGuard === guardKey) {
@@ -1061,6 +1061,477 @@
     };
   }
 
+  // ---- Facebook helpers ----
+  const FB_HOSTS = new Set([
+    'facebook.com',
+    'www.facebook.com',
+    'web.facebook.com',
+    'm.facebook.com',
+    'mbasic.facebook.com',
+    'fb.com',
+    'www.fb.com',
+  ]);
+  const FB_KEPT_QUERY_PARAMS = [
+    'story_fbid',
+    'fbid',
+    'v',
+    'id',
+    'set',
+    'comment_id',
+    'reply_comment_id',
+    'multi_permalinks',
+  ];
+  const FB_RESERVED_SEGMENTS = new Set([
+    'watch',
+    'reel',
+    'reels',
+    'photo',
+    'photos',
+    'videos',
+    'permalink.php',
+    'story.php',
+    'profile.php',
+    'groups',
+    'pages',
+    'events',
+    'saved',
+    'bookmarks',
+    'friends',
+    'following',
+    'marketplace',
+    'gaming',
+    'stories',
+    'share',
+    'sharer.php',
+    'allactivity',
+    'hashtag',
+    'search',
+  ]);
+  const FB_REACTION_NAMES = ['like', 'love', 'care', 'haha', 'wow', 'sad', 'angry'];
+  let lastFacebookAnchor = null;
+
+  function normalizeFacebookReactionLabel(raw) {
+    if (!raw || typeof raw !== 'string') return null;
+    const lower = raw.trim().toLowerCase();
+    if (!lower) return null;
+    for (const name of FB_REACTION_NAMES) {
+      if (
+        lower === name ||
+        new RegExp(`\\b(?:remove\\s+)?${name}(?:d|\\s+reaction)?\\b`, 'i').test(lower)
+      ) {
+        return name;
+      }
+    }
+    return null;
+  }
+
+  function parseFacebookUrl(href) {
+    if (!href || typeof href !== 'string') {
+      return { postId: null, postUrl: null, authorHandle: null, targetKind: null };
+    }
+    try {
+      const parsed = new URL(href.trim(), 'https://www.facebook.com');
+      const host = (parsed.hostname || '').toLowerCase();
+      if (host === 'l.facebook.com' || host === 'lm.facebook.com') {
+        return { postId: null, postUrl: null, authorHandle: null, targetKind: null };
+      }
+      if (!FB_HOSTS.has(host) && !host.endsWith('.facebook.com')) {
+        return { postId: null, postUrl: null, authorHandle: null, targetKind: null };
+      }
+
+      const cleanParams = new URLSearchParams();
+      for (const key of FB_KEPT_QUERY_PARAMS) {
+        const val = parsed.searchParams.get(key);
+        if (val) cleanParams.set(key, val);
+      }
+      const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+      const qs = cleanParams.toString();
+      const postUrl = `https://www.facebook.com${pathname}${qs ? `?${qs}` : ''}`;
+
+      const segments = pathname.split('/').filter(Boolean);
+      let authorHandle = null;
+      let postId = null;
+      let targetKind = null;
+
+      const storyFbid = parsed.searchParams.get('story_fbid');
+      const fbid = parsed.searchParams.get('fbid');
+      const watchV = parsed.searchParams.get('v');
+      const commentId =
+        parsed.searchParams.get('reply_comment_id') || parsed.searchParams.get('comment_id');
+
+      if (storyFbid) {
+        postId = storyFbid;
+        targetKind = 'post';
+      } else if (fbid) {
+        postId = fbid;
+        targetKind = pathname.includes('photo') ? 'photo' : 'post';
+      } else if (watchV && (pathname === '/watch' || pathname === '/video.php')) {
+        postId = watchV;
+        targetKind = 'video';
+      } else if (segments.length >= 2 && segments[0] === 'reel') {
+        postId = segments[1];
+        targetKind = 'reel';
+      } else if (
+        segments.length >= 4 &&
+        segments[0] === 'groups' &&
+        (segments[2] === 'posts' || segments[2] === 'permalink')
+      ) {
+        postId = segments[3];
+        authorHandle = `groups/${segments[1]}`;
+        targetKind = 'group_post';
+      } else if (segments.length >= 3 && (segments[1] === 'posts' || segments[1] === 'videos')) {
+        authorHandle = FB_RESERVED_SEGMENTS.has(segments[0].toLowerCase()) ? null : segments[0];
+        postId = segments[2];
+        targetKind = segments[1] === 'videos' ? 'video' : 'post';
+      } else if (
+        segments.length >= 3 &&
+        segments[0] === 'share' &&
+        (segments[1] === 'p' || segments[1] === 'r' || segments[1] === 'v')
+      ) {
+        postId = segments[2];
+        targetKind = segments[1] === 'r' ? 'reel' : segments[1] === 'v' ? 'video' : 'post';
+      } else if (segments.length >= 3 && segments[1] === 'photos') {
+        authorHandle = FB_RESERVED_SEGMENTS.has(segments[0].toLowerCase()) ? null : segments[0];
+        postId = segments[segments.length - 1];
+        targetKind = 'photo';
+      } else if (segments.length === 1 && !FB_RESERVED_SEGMENTS.has(segments[0].toLowerCase())) {
+        authorHandle = segments[0];
+        targetKind = 'page';
+      } else if (pathname === '/profile.php' && parsed.searchParams.get('id')) {
+        authorHandle = parsed.searchParams.get('id');
+        targetKind = 'page';
+      }
+
+      if (commentId && postId) {
+        postId = `${postId}#${commentId}`;
+      }
+
+      return { postId, postUrl, authorHandle, targetKind };
+    } catch {
+      return { postId: null, postUrl: null, authorHandle: null, targetKind: null };
+    }
+  }
+
+  function classifyFacebookControlState(signals) {
+    const ariaLabel = (signals.ariaLabel || '').toLowerCase().trim();
+    const ariaPressed = signals.ariaPressed || '';
+    const text = (signals.textContent || '').toLowerCase().trim();
+    const testId = (signals.dataTestId || '').toLowerCase();
+
+    if (
+      /\bunsave\b|\bremove from saved\b/.test(ariaLabel) ||
+      /\bunsave\b|\bremove from saved\b/.test(text) ||
+      ((/\bsave\s+(?:post|video|reel|link|item|photo|to saved)\b|^save$/.test(ariaLabel) ||
+        /\bsave\s+(?:post|video|reel|link|item|photo|to saved)\b|^save$/.test(text)) &&
+        ariaPressed === 'true')
+    ) {
+      return { category: 'bookmark', active: true, signal: 'fb:saved' };
+    }
+    if (
+      /\bsave\s+(?:post|video|reel|link|item|photo|to saved)\b|^save$/.test(ariaLabel) ||
+      /\bsave\s+(?:post|video|reel|link|item|photo|to saved)\b|^save$/.test(text)
+    ) {
+      return { category: 'bookmark', active: false, signal: 'fb:save' };
+    }
+
+    if (/^(?:following|unfollow)\b/.test(ariaLabel) || /^(?:following|unfollow)\b/.test(text)) {
+      return { category: 'follow', active: true, signal: 'fb:following' };
+    }
+    if (/^(?:follow|follow page)\b/.test(ariaLabel) || text === 'follow' || text === 'follow page') {
+      return { category: 'follow', active: false, signal: 'fb:follow' };
+    }
+
+    if (
+      /^(?:remove|undo|unreact|clear|cancel|delete)\s+(?:your\s+)?(?:like|love|care|haha|wow|sad|angry|reaction)\b/.test(
+        ariaLabel
+      ) ||
+      /^(?:unlike|un-like|unreact)\b/.test(ariaLabel) ||
+      (!ariaLabel && /^(?:unlike|un-like|unreact)\b/.test(text))
+    ) {
+      const reactionType = normalizeFacebookReactionLabel(ariaLabel) || 'like';
+      return {
+        category: 'like',
+        active: true,
+        reactionType,
+        signal: `fb:remove_${reactionType}`,
+      };
+    }
+    if (/^change\s+(?:.+\s+)?reaction\b/.test(ariaLabel)) {
+      const reactionType =
+        normalizeFacebookReactionLabel(ariaLabel) || normalizeFacebookReactionLabel(text) || 'like';
+      return {
+        category: 'like',
+        active: true,
+        reactionType,
+        signal: `fb:change_${reactionType}`,
+      };
+    }
+    if (/^(?:you\s+)?reacted\b/.test(ariaLabel)) {
+      const reactionType =
+        normalizeFacebookReactionLabel(ariaLabel) || normalizeFacebookReactionLabel(text) || 'like';
+      return {
+        category: 'like',
+        active: true,
+        reactionType,
+        signal: `fb:reacted_${reactionType}`,
+      };
+    }
+
+    const exactMatch =
+      /^(?:react with\s+|like\s+(?:this\s+)?)?(like|love|care|haha|wow|sad|angry|liked|loved|cared)(?:\s+(?:this\s+)?(?:post|photo|video|reel|comment|reply|item|page|status|story))?$/i.exec(
+        ariaLabel || text
+      );
+    const isNonActionSummary =
+      /\b(?:likes?|reactions?)\s+by\b|\bpeople\s+who\b|\bwho\s+reacted\b|\bsee\s+who\b|\bview\s+likes\b/i.test(
+        ariaLabel
+      );
+    const isGenericReact =
+      /^react(?:\s+(?:to\s+(?:this\s+)?(?:post|photo|video|reel|comment|reply|status|story)|or\s+like))?$/i.test(
+        ariaLabel
+      );
+    const isScopedLikeAria =
+      !isNonActionSummary &&
+      /^like(?:\s*[·•,:-]\s*.*|\s+(?:or\s+react|and\s+react|button|to\s+react).*|\s*\(\s*[\d,.kmb]+\s*\)|\s+[\d,.]+[kmb]?)?$/i.test(
+        ariaLabel
+      );
+    const isLikeTextWithCount = !ariaLabel && /^like(?:\s+[\d,.]+[kmb]?)?$/i.test(text);
+    const exactReaction = normalizeFacebookReactionLabel(exactMatch?.[1] || '');
+    const textReaction = /^(?:love|care|haha|wow|sad|angry|liked|loved|cared)$/i.test(text)
+      ? normalizeFacebookReactionLabel(text)
+      : null;
+    if (
+      exactReaction ||
+      isGenericReact ||
+      isScopedLikeAria ||
+      isLikeTextWithCount ||
+      testId.includes('reaction') ||
+      ariaLabel === 'like'
+    ) {
+      const reactionType =
+        (textReaction && (ariaLabel === 'like' || !ariaLabel) ? textReaction : null) ||
+        exactReaction ||
+        normalizeFacebookReactionLabel(text) ||
+        'like';
+      const isLikedWord =
+        /^(?:liked|loved|cared)\b/.test(ariaLabel) || /^(?:liked|loved|cared)\b/.test(text);
+      const active =
+        ariaPressed === 'true' ||
+        isLikedWord ||
+        Boolean(textReaction && reactionType !== 'like') ||
+        (reactionType !== 'like' && text === reactionType);
+      return {
+        category: 'like',
+        active,
+        reactionType,
+        signal: active ? `fb:reacted_${reactionType}` : `fb:${reactionType}`,
+      };
+    }
+
+    return null;
+  }
+
+  function findFacebookExplicitPostContainer(el) {
+    if (!el) return null;
+    const direct =
+      el.closest?.(
+        '[role="article"], [data-pagelet^="FeedUnit"], [data-pagelet*="FeedUnit"], [aria-posinset]'
+      ) || null;
+    if (direct) return direct;
+
+    let cur = el;
+    let steps = 0;
+    while (cur && steps < 64) {
+      const parent = cur.parentElement;
+      if (!parent || parent === document.body || parent === document.documentElement) {
+        break;
+      }
+      if (typeof parent.getAttribute === 'function' && parent.getAttribute('role') === 'feed') {
+        return cur;
+      }
+      cur = parent;
+      steps += 1;
+    }
+    return null;
+  }
+
+  function findFacebookPostContainer(control) {
+    const direct = findFacebookExplicitPostContainer(control);
+    if (direct) return direct;
+    if (
+      lastFacebookAnchor?.container &&
+      lastFacebookAnchor.container.isConnected !== false &&
+      Date.now() - lastFacebookAnchor.ts < 15000
+    ) {
+      return lastFacebookAnchor.container;
+    }
+    return control?.closest?.('[aria-modal="true"], [role="dialog"], [role="main"], main') || document;
+  }
+
+  function extractFacebookPostMetadata(control) {
+    const container = findFacebookPostContainer(control);
+    let urlInfo = { postId: null, postUrl: null, authorHandle: null, targetKind: null };
+
+    if (container && typeof container.querySelectorAll === 'function') {
+      const links = container.querySelectorAll('a[href]');
+      for (const a of links) {
+        const href = a.getAttribute?.('href') || '';
+        if (!href) continue;
+        const parsed = parseFacebookUrl(href);
+        if (parsed.postId && parsed.targetKind !== 'page') {
+          urlInfo = parsed;
+          break;
+        }
+      }
+      if (!urlInfo.postId) {
+        for (const a of links) {
+          const href = a.getAttribute?.('href') || '';
+          const parsed = parseFacebookUrl(href);
+          if (parsed.postUrl && parsed.authorHandle) {
+            urlInfo = parsed;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!urlInfo.postId) {
+      const docParsed = parseFacebookUrl(window.location?.href || '');
+      if (docParsed.postId) {
+        urlInfo = docParsed;
+      } else if (!urlInfo.postUrl && docParsed.postUrl && docParsed.targetKind !== null) {
+        urlInfo = docParsed;
+      }
+    }
+
+    const postAuthorName =
+      queryFirstNonEmptyText(container, [
+        '[data-ad-rendering-role="profile_name"] a',
+        'h2 a',
+        'h3 a',
+        'h4 a',
+        'strong a',
+      ]) || null;
+
+    let postAuthorHandle = urlInfo.authorHandle;
+    if (!postAuthorHandle && container && typeof container.querySelector === 'function') {
+      const headerLink = container.querySelector(
+        '[data-ad-rendering-role="profile_name"] a[href], h2 a[href], h3 a[href], h4 a[href], strong a[href]'
+      );
+      if (headerLink) {
+        postAuthorHandle = parseFacebookUrl(headerLink.getAttribute('href') || '').authorHandle;
+      }
+    }
+
+    const postText =
+      queryFirstNonEmptyText(container, [
+        '[data-ad-preview="message"]',
+        '[data-ad-comet-preview="message"]',
+        '[data-ad-rendering-role="story_message"]',
+        'div[dir="auto"][style*="text-align"]',
+        'div[dir="auto"]',
+      ]) || null;
+
+    const hasMedia =
+      typeof container?.querySelector === 'function' &&
+      Boolean(container.querySelector('img[src*="scontent"], video'));
+
+    const signals = readSignals(control);
+    const cls = signals ? classifyFacebookControlState(signals) : null;
+
+    return {
+      postId: urlInfo.postId,
+      postUrl: urlInfo.postUrl,
+      postText,
+      postAuthorHandle,
+      postAuthorName,
+      hasMedia,
+      quotedPostUrl: null,
+      targetKind: urlInfo.targetKind || 'post',
+      reactionType: cls?.reactionType || null,
+    };
+  }
+
+  function extractFacebookFollowTarget(control) {
+    const scope =
+      control?.closest?.('[role="article"], [role="listitem"], main') || document;
+    let targetUrl = null;
+    let targetUsername = null;
+    let targetDisplayName = null;
+
+    if (scope && typeof scope.querySelectorAll === 'function') {
+      const links = scope.querySelectorAll('a[href]');
+      for (const a of links) {
+        const href = a.getAttribute?.('href') || '';
+        const parsed = parseFacebookUrl(href);
+        if (parsed.authorHandle) {
+          targetUsername = parsed.authorHandle;
+          targetUrl = parsed.postUrl;
+          const label = extractReadableText(a);
+          if (label && !/^(follow|following|unfollow|like|share|comment)$/i.test(label)) {
+            targetDisplayName = label;
+          }
+          break;
+        }
+      }
+    }
+
+    if (!targetDisplayName) {
+      targetDisplayName =
+        queryFirstNonEmptyText(scope, ['h1', 'h2 a', 'h3 a', 'strong a']) || null;
+    }
+
+    if (!targetUsername) {
+      const locParsed = parseFacebookUrl(window.location?.href || '');
+      if (locParsed.authorHandle) {
+        targetUsername = locParsed.authorHandle;
+        targetUrl = targetUrl || locParsed.postUrl;
+      } else if (targetDisplayName) {
+        targetUsername = targetDisplayName.replace(/\s+/g, '');
+      }
+    }
+
+    if (!targetUrl && targetUsername) {
+      targetUrl = /^\d{5,}$/.test(targetUsername)
+        ? `https://www.facebook.com/profile.php?id=${targetUsername}`
+        : `https://www.facebook.com/${targetUsername}`;
+    }
+
+    return {
+      targetUsername,
+      targetDisplayName,
+      targetUrl,
+    };
+  }
+
+  function readFacebookLoggedInAccount() {
+    if (typeof document.querySelector !== 'function') {
+      return { accountUsername: null, accountDisplayName: null };
+    }
+    const profileLink = document.querySelector(
+      '[aria-label="Your profile"] a[href], a[aria-label*="your profile" i][href]'
+    );
+    if (!profileLink) {
+      return { accountUsername: null, accountDisplayName: null };
+    }
+    const parsed = parseFacebookUrl(profileLink.getAttribute('href') || '');
+    const displayName = extractReadableText(profileLink) || null;
+    return {
+      accountUsername: parsed.authorHandle || null,
+      accountDisplayName: displayName,
+    };
+  }
+
+  function updateFacebookAnchor(target) {
+    if (resolvePlatformObserver().id !== 'facebook') return;
+    if (!target || typeof target.closest !== 'function') return;
+    const container = findFacebookExplicitPostContainer(target);
+    if (!container) return;
+    lastFacebookAnchor = {
+      container,
+      ts: Date.now(),
+    };
+  }
+
   const PLATFORM_OBSERVERS = [
     {
       id: 'x',
@@ -1118,6 +1589,25 @@
       extractFollowTarget: extractYouTubeFollowTarget,
       scanLikedSelector: null,
     },
+    {
+      id: 'facebook',
+      label: 'Facebook',
+      hosts: ['www.facebook.com', 'web.facebook.com', 'facebook.com'],
+      exactSelector:
+        '[aria-label="Like"], [aria-label^="Like " i], [aria-label="Liked" i], [aria-label^="React" i], [aria-label^="Unlike" i], [aria-label^="Remove " i], [aria-label^="Undo " i], [aria-label^="Change " i][aria-label*="reaction" i], [aria-label*="reacted" i], [role="menuitem"], [aria-label*="Save" i], [aria-label*="Unsave" i], [aria-label*="Follow" i], [aria-label*="Following" i], [role="toolbar"] [role="button"]',
+      categorySelectors: {
+        like: '[aria-label="Like"], [aria-label^="Like " i], [aria-label="Liked" i], [aria-label^="React" i], [aria-label^="Unlike" i], [aria-label^="Remove " i], [aria-label^="Undo " i], [aria-label^="Change " i][aria-label*="reaction" i], [aria-label*="reacted" i], [aria-pressed="true"]',
+        bookmark: '[aria-label*="Save" i], [aria-label*="Unsave" i], [role="menuitem"]',
+        follow: '[aria-label*="Follow" i], [aria-label*="Following" i]',
+      },
+      scopeSelector: '[role="article"], [data-pagelet^="FeedUnit"], [data-pagelet*="FeedUnit"], [aria-posinset], [role="menu"], [role="dialog"], [role="main"], main',
+      classifyControlState: classifyFacebookControlState,
+      readLoggedInAccount: readFacebookLoggedInAccount,
+      extractPostMetadata: extractFacebookPostMetadata,
+      extractFollowTarget: extractFacebookFollowTarget,
+      scanLikedSelector:
+        '[aria-label^="Remove " i], [aria-label^="Undo " i], [aria-label^="Unlike" i], [aria-label^="Change " i][aria-label*="reaction" i], [aria-label*="reacted" i], [aria-pressed="true"]',
+    },
   ];
 
   function resolvePlatformObserver() {
@@ -1132,7 +1622,10 @@
   let observerSuppressedUntil = 0;
   const pendingTransitions = new WeakMap();
   const pendingCommentBoxes = new WeakSet();
+  const pendingFbFallbackControls = new WeakSet();
   const recentCommentSignatures = new Map();
+  const recentLiveFacebookKeys = new Map();
+  const recentLiveFacebookUnlikeKeys = new Map();
   const scannedCatchupKeys = new Set();
   const diagnostics = {
     tweetContainersSeen: 0,
@@ -1164,19 +1657,104 @@
 
   function readSignals(el) {
     if (!el || !(el instanceof Element)) return null;
+    let ariaLabel = el.getAttribute('aria-label') || '';
+    let ariaPressed = el.getAttribute('aria-pressed') || '';
+    if (resolvePlatformObserver().id === 'facebook') {
+      const fbContainerSelector =
+        '[role="article"], [aria-posinset], [data-pagelet^="FeedUnit"], [data-pagelet*="FeedUnit"], [role="feed"], [role="main"], main, [role="dialog"]';
+      const isPostContainer =
+        typeof el.matches === 'function' &&
+        el.matches('[role="article"], [aria-posinset], [data-pagelet^="FeedUnit"], [data-pagelet*="FeedUnit"], [role="feed"], [role="main"], main');
+      if (!isPostContainer && typeof el.querySelector === 'function') {
+        const nestedBtn = el.querySelector('[role="button"]');
+        const nestedCount =
+          nestedBtn && typeof el.querySelectorAll === 'function'
+            ? el.querySelectorAll('[role="button"]').length
+            : nestedBtn
+              ? 1
+              : 0;
+        if (!nestedBtn || nestedBtn === el || nestedCount <= 2) {
+          if (!ariaLabel) {
+            const labelledChild = el.querySelector('[aria-label]');
+            if (labelledChild) ariaLabel = labelledChild.getAttribute('aria-label') || '';
+          } else if (/^(?:like|react)$/i.test(ariaLabel.trim())) {
+            const activeChild = el.querySelector(
+              '[aria-label^="Remove " i], [aria-label^="Undo " i], [aria-label^="Unlike" i], [aria-label^="Change " i][aria-label*="reaction" i], [aria-label*="reacted" i]'
+            );
+            if (activeChild) ariaLabel = activeChild.getAttribute('aria-label') || ariaLabel;
+          }
+          if (!ariaPressed) {
+            const pressedChild = el.querySelector('[aria-pressed="true"], [aria-pressed]');
+            if (pressedChild) ariaPressed = pressedChild.getAttribute('aria-pressed') || '';
+          }
+        } else if (!ariaPressed) {
+          const pressedTrueChild = el.querySelector('[aria-pressed="true"]');
+          if (pressedTrueChild) ariaPressed = 'true';
+        }
+      }
+      if (!ariaLabel && typeof el.closest === 'function') {
+        const labelAncestor = el.closest('[aria-label]');
+        if (labelAncestor && !(typeof labelAncestor.matches === 'function' && labelAncestor.matches(fbContainerSelector))) {
+          ariaLabel = labelAncestor.getAttribute('aria-label') || '';
+        }
+      }
+      if (!ariaPressed && typeof el.closest === 'function') {
+        const pressedAncestor = el.closest('[aria-pressed]');
+        if (pressedAncestor && !(typeof pressedAncestor.matches === 'function' && pressedAncestor.matches(fbContainerSelector))) {
+          ariaPressed = pressedAncestor.getAttribute('aria-pressed') || '';
+        }
+      }
+    }
     return {
       dataTestId: el.getAttribute('data-testid') || '',
-      ariaLabel: el.getAttribute('aria-label') || '',
-      ariaPressed: el.getAttribute('aria-pressed') || '',
+      ariaLabel,
+      ariaPressed,
       textContent: el.textContent || '',
     };
   }
 
   function findActionControl(target, adapter) {
-    if (!target || !(target instanceof Element)) return null;
-    const exact = typeof target.closest === 'function' ? target.closest(adapter.exactSelector) : null;
+    const rawTarget = target && target.nodeType === 3 ? target.parentElement : target;
+    if (!rawTarget || !(rawTarget instanceof Element)) return null;
+    if (adapter.id === 'facebook') {
+      const btn =
+        typeof rawTarget.closest === 'function'
+          ? rawTarget.closest('button, [role="button"], [role="menuitem"]')
+          : null;
+      if (btn) {
+        const btnSignals = readSignals(btn);
+        if (btnSignals && adapter.classifyControlState(btnSignals)) {
+          return btn;
+        }
+      }
+      const exact = typeof rawTarget.closest === 'function' ? rawTarget.closest(adapter.exactSelector) : null;
+      if (exact) {
+        const exactSignals = readSignals(exact);
+        if (exactSignals && adapter.classifyControlState(exactSignals)) {
+          return exact;
+        }
+      }
+      let cur = rawTarget;
+      let steps = 0;
+      while (cur && cur instanceof Element && steps < 5) {
+        if (
+          typeof cur.matches === 'function' &&
+          cur.matches('[role="article"], [aria-posinset], [data-pagelet*="FeedUnit"], [role="feed"], [role="main"], main, [role="dialog"]')
+        ) {
+          break;
+        }
+        const curSignals = readSignals(cur);
+        if (curSignals && adapter.classifyControlState(curSignals)) {
+          return cur;
+        }
+        cur = cur.parentElement;
+        steps += 1;
+      }
+      return exact || btn;
+    }
+    const exact = typeof rawTarget.closest === 'function' ? rawTarget.closest(adapter.exactSelector) : null;
     if (exact) return exact;
-    return target.closest('button, [role="button"]');
+    return typeof rawTarget.closest === 'function' ? rawTarget.closest('button, [role="button"]') : null;
   }
 
   function createEventId() {
@@ -1247,6 +1825,11 @@
     if (postMeta.targetKind) rawMetaObj.targetKind = postMeta.targetKind;
     if (postMeta.videoTitle) rawMetaObj.videoTitle = postMeta.videoTitle;
     if (postMeta.textDebug) rawMetaObj.textDebug = postMeta.textDebug;
+    const effectiveReaction =
+      (eventType === 'like' || eventType === 'unlike') && adapter.id === 'facebook'
+        ? afterState?.reactionType || beforeState?.reactionType || postMeta.reactionType || 'like'
+        : null;
+    if (effectiveReaction) rawMetaObj.reactionType = effectiveReaction;
 
     return {
       id: createEventId(),
@@ -1271,19 +1854,160 @@
     };
   }
 
-  function resolveLiveControl(control, groupContainer, scope, category, adapter) {
+  function getFacebookPostDedupKey(postMeta) {
+    if (!postMeta) return null;
+    if (postMeta.postId) return `post:${postMeta.postId}`;
+    if (postMeta.postUrl) return `url:${postMeta.postUrl.toLowerCase()}`;
+    return null;
+  }
+
+  function wasRecentFacebookLiveEvent(eventType, postMeta) {
+    const key = getFacebookPostDedupKey(postMeta);
+    if (!key) return false;
+    const map = eventType === 'unlike' ? recentLiveFacebookUnlikeKeys : recentLiveFacebookKeys;
+    const prevTs = map.get(key);
+    return Boolean(prevTs && Date.now() - prevTs < 4000);
+  }
+
+  function wasRecentFacebookLiveLike(postMeta) {
+    return wasRecentFacebookLiveEvent('like', postMeta);
+  }
+
+  function markFacebookLiveEmitted(adapter, eventType, payload) {
+    if (eventType === 'like' && payload.postId) {
+      scannedCatchupKeys.add(`${adapter.id}:like:${payload.postId}`);
+    } else if (eventType === 'bookmark' && payload.postId) {
+      scannedCatchupKeys.add(`${adapter.id}:bookmark:${payload.postId}`);
+    } else if (eventType === 'follow' && payload.targetUsername) {
+      scannedCatchupKeys.add(`${adapter.id}:follow:${payload.targetUsername.toLowerCase()}`);
+    }
+    if (adapter.id === 'facebook') {
+      const key = getFacebookPostDedupKey(payload);
+      if (eventType === 'like') {
+        if (payload.postUrl) {
+          scannedCatchupKeys.add(`facebook:like:url:${payload.postUrl.toLowerCase()}`);
+        }
+        if (key) {
+          recentLiveFacebookKeys.set(key, Date.now());
+          recentLiveFacebookUnlikeKeys.delete(key);
+        }
+      } else if (eventType === 'unlike' && key) {
+        recentLiveFacebookKeys.delete(key);
+        recentLiveFacebookUnlikeKeys.set(key, Date.now());
+        if (payload.postId) {
+          scannedCatchupKeys.delete(`facebook:like:${payload.postId}`);
+        }
+        if (payload.postUrl) {
+          scannedCatchupKeys.delete(`facebook:like:url:${payload.postUrl.toLowerCase()}`);
+        }
+      }
+    }
+  }
+
+  function snapshotActiveFacebookControls(container, adapter) {
+    const activeEls = new Set();
+    const activePostKeys = new Set();
+    if (!container || adapter.id !== 'facebook') {
+      return { activeEls, activePostKeys };
+    }
+    const sel = adapter.categorySelectors?.like || adapter.scanLikedSelector;
+    if (!sel) return { activeEls, activePostKeys };
+    const list = typeof container.querySelectorAll === 'function' ? container.querySelectorAll(sel) : null;
+    const items =
+      list && list.length > 0
+        ? Array.from(list)
+        : typeof container.querySelector === 'function'
+          ? [container.querySelector(sel)].filter(Boolean)
+          : [];
+    for (const el of items) {
+      const sig = readSignals(el);
+      const st = sig ? adapter.classifyControlState(sig) : null;
+      if (st?.category === 'like' && st.active) {
+        activeEls.add(el);
+        const key = getFacebookPostDedupKey(adapter.extractPostMetadata(el));
+        if (key) activePostKeys.add(key);
+      }
+    }
+    return { activeEls, activePostKeys };
+  }
+
+  function findActiveFacebookReactionControl(container, adapter, skipEls = null, skipPostKeys = null, wantedPostKey = null) {
+    if (!container) return null;
+    const selector = adapter.categorySelectors?.like || adapter.scanLikedSelector;
+    if (!selector) return null;
+    const list =
+      typeof container.querySelectorAll === 'function' ? container.querySelectorAll(selector) : null;
+    const candidates =
+      list && list.length > 0
+        ? Array.from(list)
+        : typeof container.querySelector === 'function'
+          ? [container.querySelector(selector)].filter(Boolean)
+          : [];
+    for (const el of candidates) {
+      if (skipEls && skipEls.has(el)) continue;
+      const sig = readSignals(el);
+      const st = sig ? adapter.classifyControlState(sig) : null;
+      if (st?.category === 'like' && st.active) {
+        if ((skipPostKeys && skipPostKeys.size > 0) || wantedPostKey) {
+          const key = getFacebookPostDedupKey(adapter.extractPostMetadata(el));
+          if (skipPostKeys && skipPostKeys.size > 0 && key && skipPostKeys.has(key)) continue;
+          if (wantedPostKey && key && key !== wantedPostKey) continue;
+        }
+        return { el, state: st };
+      }
+    }
+    return null;
+  }
+
+  function resolveLiveControl(control, containers, beforeState, adapter, skipEls = null) {
     if (control.isConnected !== false) {
-      return control;
+      const sig = readSignals(control);
+      const st = sig ? adapter.classifyControlState(sig) : null;
+      if (!beforeState || resolveTransitionEventType(beforeState, st)) {
+        return control;
+      }
     }
-    const selector = adapter.categorySelectors?.[category];
+    const selector = adapter.categorySelectors?.[beforeState.category];
     if (!selector) return control;
-    const container =
-      (groupContainer && groupContainer.isConnected !== false ? groupContainer : null) ||
-      (scope && scope.isConnected !== false ? scope : null);
-    if (container && typeof container.querySelector === 'function') {
-      return container.querySelector(selector) || control;
+
+    let firstCandidate = null;
+    for (const container of containers) {
+      if (!container || container.isConnected === false) continue;
+      const list =
+        typeof container.querySelectorAll === 'function' ? container.querySelectorAll(selector) : null;
+      const candidates =
+        list && list.length > 0
+          ? Array.from(list)
+          : typeof container.querySelector === 'function'
+            ? [container.querySelector(selector)].filter(Boolean)
+            : [];
+      for (const el of candidates) {
+        if (skipEls && el !== control && skipEls.has(el)) continue;
+        if (!firstCandidate) firstCandidate = el;
+        const sig = readSignals(el);
+        const st = sig ? adapter.classifyControlState(sig) : null;
+        if (resolveTransitionEventType(beforeState, st)) {
+          return el;
+        }
+      }
+      if (
+        adapter.id === 'facebook' &&
+        beforeState.active &&
+        typeof container.querySelectorAll === 'function' &&
+        container !== document.body
+      ) {
+        const genericBtns = container.querySelectorAll('button, [role="button"]') || [];
+        for (const el of genericBtns) {
+          if (skipEls && el !== control && skipEls.has(el)) continue;
+          const sig = readSignals(el);
+          const st = sig ? adapter.classifyControlState(sig) : null;
+          if (resolveTransitionEventType(beforeState, st)) {
+            return el;
+          }
+        }
+      }
     }
-    return control;
+    return control.isConnected !== false ? control : firstCandidate || control;
   }
 
   function watchControlTransition(control, beforeState, adapter) {
@@ -1292,21 +2016,212 @@
     const preClickMeta =
       beforeState.category === 'follow' ? null : adapter.extractPostMetadata(control);
 
+    const directPostContainer =
+      adapter.id === 'facebook' ? findFacebookExplicitPostContainer(control) : null;
+    const validLastAnchor =
+      adapter.id === 'facebook' &&
+      lastFacebookAnchor?.container &&
+      lastFacebookAnchor.container.isConnected !== false &&
+      Date.now() - lastFacebookAnchor.ts < 15000
+        ? lastFacebookAnchor.container
+        : null;
+    const anchorContainer = directPostContainer || validLastAnchor;
+
+    const insideReactionDock =
+      adapter.id === 'facebook' &&
+      Boolean(
+        control.closest?.(
+          '[aria-label="Reactions" i], [aria-label*="reaction" i][role="toolbar"], [role="dialog"][aria-label*="reaction" i]'
+        )
+      );
+    const isPortalToolbar =
+      adapter.id === 'facebook' &&
+      Boolean(control.closest?.('[role="toolbar"]')) &&
+      (!directPostContainer || insideReactionDock);
+    const outsideMainArea =
+      adapter.id === 'facebook' &&
+      !directPostContainer &&
+      !control.closest?.('[role="main"], main');
+    const isFbPortalTray =
+      adapter.id === 'facebook' &&
+      beforeState.category === 'like' &&
+      !beforeState.active &&
+      Boolean(anchorContainer) &&
+      (insideReactionDock || isPortalToolbar || (outsideMainArea && Boolean(validLastAnchor)));
+
+    const isFbPortalMenuSave =
+      adapter.id === 'facebook' &&
+      beforeState.category === 'bookmark' &&
+      (control.getAttribute?.('role') === 'menuitem' || Boolean(control.closest?.('[role="menu"]')));
+
+    const controlParent = control.parentElement || null;
+    const controlSlot =
+      control.closest?.('[role="group"], [data-visualcompletion="ignore-dynamic"]') ||
+      controlParent;
+
     const scope =
+      (isFbPortalTray && anchorContainer ? anchorContainer : null) ||
+      directPostContainer ||
       control.closest(adapter.scopeSelector) ||
       (adapter.id === 'x' ? control.closest('[aria-modal="true"], [data-testid="Layer"], [role="dialog"]') : null) ||
+      anchorContainer ||
+      document.body ||
       control;
     const groupContainer = typeof control.closest === 'function' ? control.closest('[role="group"]') : null;
 
+    const preSnapshot =
+      adapter.id === 'facebook' && beforeState.category === 'like'
+        ? snapshotActiveFacebookControls(
+            directPostContainer || (isFbPortalTray ? anchorContainer : null) || scope,
+            adapter
+          )
+        : { activeEls: null, activePostKeys: null };
+    const prePostKey = getFacebookPostDedupKey(preClickMeta);
+    let sawFacebookMutation = false;
+
     const verifyAndEmit = () => {
-      const currentControl = resolveLiveControl(control, groupContainer, scope, beforeState.category, adapter);
+      if (isFbPortalTray) {
+        const targetContainer = anchorContainer || scope;
+        const activeMatch = findActiveFacebookReactionControl(
+          targetContainer,
+          adapter,
+          preSnapshot.activeEls,
+          preSnapshot.activePostKeys
+        );
+        if (activeMatch) {
+          const finalAfter = {
+            ...activeMatch.state,
+            reactionType: beforeState.reactionType || activeMatch.state.reactionType || 'like',
+            signal: `fb:portal_${beforeState.reactionType || activeMatch.state.reactionType || 'like'}`,
+          };
+          const payload = buildEventPayload(
+            'like',
+            activeMatch.el || control,
+            { ...beforeState, active: false },
+            finalAfter,
+            undefined,
+            preClickMeta
+          );
+          if (wasRecentFacebookLiveLike(payload)) return true;
+          diagnostics.confirmedTransitions++;
+          diagnostics.lastSignalAt = new Date().toISOString();
+          markFacebookLiveEmitted(adapter, 'like', payload);
+          sendMessageWithRetry({ type: 'XAL_RECORD_EVENT', event: payload });
+          return true;
+        }
+        if (insideReactionDock || outsideMainArea) {
+          return false;
+        }
+      }
+
+      if (isFbPortalMenuSave && control.isConnected === false) {
+        const eventType = beforeState.active ? 'unbookmark' : 'bookmark';
+        const afterState = {
+          category: 'bookmark',
+          active: !beforeState.active,
+          signal: eventType === 'bookmark' ? 'fb:menu_saved' : 'fb:menu_unsaved',
+        };
+        diagnostics.confirmedTransitions++;
+        diagnostics.lastSignalAt = new Date().toISOString();
+        const payload = buildEventPayload(
+          eventType,
+          anchorContainer || control,
+          beforeState,
+          afterState,
+          undefined,
+          preClickMeta
+        );
+        markFacebookLiveEmitted(adapter, eventType, payload);
+        sendMessageWithRetry({ type: 'XAL_RECORD_EVENT', event: payload });
+        return true;
+      }
+
+      const fallbackContainers =
+        adapter.id === 'facebook'
+          ? [controlSlot, controlParent, groupContainer, directPostContainer, scope]
+          : [groupContainer, scope];
+      const currentControl = resolveLiveControl(
+        control,
+        fallbackContainers,
+        beforeState,
+        adapter,
+        scope === document.body && !beforeState.active ? preSnapshot.activeEls : null
+      );
       const afterSignals = readSignals(currentControl);
       const afterState = afterSignals ? adapter.classifyControlState(afterSignals) : null;
       const eventType = resolveTransitionEventType(beforeState, afterState);
+
+      if (!eventType && adapter.id === 'facebook' && beforeState.category === 'like' && !beforeState.active) {
+        const sweepContainer = directPostContainer || anchorContainer || scope;
+        const activeMatch = findActiveFacebookReactionControl(
+          sweepContainer,
+          adapter,
+          preSnapshot.activeEls,
+          preSnapshot.activePostKeys
+        );
+        if (activeMatch) {
+          const payload = buildEventPayload(
+            'like',
+            activeMatch.el,
+            beforeState,
+            activeMatch.state,
+            undefined,
+            preClickMeta
+          );
+          if (wasRecentFacebookLiveLike(payload)) return true;
+          diagnostics.confirmedTransitions++;
+          diagnostics.lastSignalAt = new Date().toISOString();
+          markFacebookLiveEmitted(adapter, 'like', payload);
+          sendMessageWithRetry({ type: 'XAL_RECORD_EVENT', event: payload });
+          return true;
+        }
+      }
+
+      if (!eventType && adapter.id === 'facebook' && beforeState.category === 'like' && beforeState.active) {
+        const controlStillActive =
+          control.isConnected !== false &&
+          (() => {
+            const sig = readSignals(control);
+            const st = sig ? adapter.classifyControlState(sig) : null;
+            return st?.category === 'like' && st.active;
+          })();
+        if (!controlStillActive && (sawFacebookMutation || control.isConnected === false)) {
+          const slotScope =
+            (controlSlot && controlSlot.isConnected !== false ? controlSlot : null) ||
+            (groupContainer && groupContainer.isConnected !== false ? groupContainer : null) ||
+            directPostContainer ||
+            scope;
+          const remainingActive =
+            slotScope && slotScope !== document.body
+              ? findActiveFacebookReactionControl(slotScope, adapter, null, null, prePostKey)
+              : null;
+          if (!remainingActive) {
+            const inferredAfter = {
+              category: 'like',
+              active: false,
+              reactionType: beforeState.reactionType || 'like',
+              signal: 'fb:unliked_sweep',
+            };
+            const payload = buildEventPayload(
+              'unlike',
+              currentControl || directPostContainer || control,
+              beforeState,
+              inferredAfter,
+              undefined,
+              preClickMeta
+            );
+            if (wasRecentFacebookLiveEvent('unlike', payload)) return true;
+            diagnostics.confirmedTransitions++;
+            diagnostics.lastSignalAt = new Date().toISOString();
+            markFacebookLiveEmitted(adapter, 'unlike', payload);
+            sendMessageWithRetry({ type: 'XAL_RECORD_EVENT', event: payload });
+            return true;
+          }
+        }
+      }
+
       if (!eventType) return false;
 
-      diagnostics.confirmedTransitions++;
-      diagnostics.lastSignalAt = new Date().toISOString();
       const payload = buildEventPayload(
         eventType,
         currentControl,
@@ -1315,27 +2230,30 @@
         undefined,
         preClickMeta
       );
-      if (eventType === 'like' && payload.postId) {
-        scannedCatchupKeys.add(`${adapter.id}:like:${payload.postId}`);
-      } else if (eventType === 'bookmark' && payload.postId) {
-        scannedCatchupKeys.add(`${adapter.id}:bookmark:${payload.postId}`);
-      } else if (eventType === 'follow' && payload.targetUsername) {
-        scannedCatchupKeys.add(`${adapter.id}:follow:${payload.targetUsername.toLowerCase()}`);
+      if (adapter.id === 'facebook' && (eventType === 'like' || eventType === 'unlike')) {
+        if (wasRecentFacebookLiveEvent(eventType, payload)) {
+          return true;
+        }
       }
+      diagnostics.confirmedTransitions++;
+      diagnostics.lastSignalAt = new Date().toISOString();
+      markFacebookLiveEmitted(adapter, eventType, payload);
       sendMessageWithRetry({ type: 'XAL_RECORD_EVENT', event: payload });
       return true;
     };
 
     const observer = new MutationObserver(() => {
+      sawFacebookMutation = true;
       if (verifyAndEmit()) {
         cleanup();
       }
     });
 
+    const timeoutMs = adapter.id === 'facebook' ? 4000 : 2500;
     const timeoutId = window.setTimeout(() => {
       verifyAndEmit();
       cleanup();
-    }, 2500);
+    }, timeoutMs);
 
     const cleanup = () => {
       observer.disconnect();
@@ -1345,6 +2263,137 @@
 
     pendingTransitions.set(control, cleanup);
     observer.observe(scope, {
+      attributes: true,
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+  }
+
+  function watchFacebookFallbackClick(target, adapter) {
+    if (adapter.id !== 'facebook') return;
+    if (!target || typeof target.closest !== 'function') return;
+    const clickable = target.closest('button, [role="button"], [role="menuitem"], [tabindex="0"]');
+    if (!clickable || pendingFbFallbackControls.has(clickable)) return;
+
+    const sig = readSignals(clickable);
+    const labelCheck = `${sig?.ariaLabel || ''} ${sig?.textContent || ''}`.toLowerCase();
+    if (
+      /\b(comment|share|send|see more|see less|hide|close|report|copy link|embed|mute|unmute|pause|play|fullscreen|write a comment|actions for)\b/i.test(
+        labelCheck
+      )
+    ) {
+      return;
+    }
+
+    const postContainer =
+      findFacebookExplicitPostContainer(clickable) ||
+      (lastFacebookAnchor?.container &&
+      lastFacebookAnchor.container.isConnected !== false &&
+      Date.now() - lastFacebookAnchor.ts < 15000
+        ? lastFacebookAnchor.container
+        : null) ||
+      clickable.closest('[role="dialog"], [role="main"], main');
+    if (!postContainer) return;
+
+    const slotScope =
+      clickable.closest?.('[role="group"], [data-visualcompletion="ignore-dynamic"]') ||
+      clickable.parentElement ||
+      postContainer;
+    const preClickMeta = adapter.extractPostMetadata(clickable);
+    const prePostKey = getFacebookPostDedupKey(preClickMeta);
+    const preSnapshot = snapshotActiveFacebookControls(postContainer, adapter);
+    const clickedActiveEl =
+      Array.from(preSnapshot.activeEls).find(
+        (el) => el === clickable || clickable.contains?.(el) || el.contains?.(clickable)
+      ) || null;
+    const clickedActiveSig = clickedActiveEl ? readSignals(clickedActiveEl) : null;
+    const clickedActiveSt = clickedActiveSig ? adapter.classifyControlState(clickedActiveSig) : null;
+    const clickedActiveReaction = clickedActiveSt?.reactionType || preClickMeta?.reactionType || 'like';
+    pendingFbFallbackControls.add(clickable);
+    let sawFallbackMutation = false;
+
+    const checkSweep = () => {
+      if (clickedActiveEl) {
+        const stillActive =
+          clickedActiveEl.isConnected !== false &&
+          (() => {
+            const s = readSignals(clickedActiveEl);
+            const st = s ? adapter.classifyControlState(s) : null;
+            return st?.category === 'like' && st.active;
+          })();
+        if (!stillActive && (sawFallbackMutation || clickedActiveEl.isConnected === false)) {
+          const checkScope = slotScope && slotScope.isConnected !== false ? slotScope : postContainer;
+          const replacementActive = findActiveFacebookReactionControl(
+            checkScope,
+            adapter,
+            null,
+            null,
+            prePostKey
+          );
+          if (!replacementActive) {
+            const reactionType = clickedActiveReaction;
+            const payload = buildEventPayload(
+              'unlike',
+              postContainer,
+              { category: 'like', active: true, reactionType, signal: 'fb:sweep_active' },
+              { category: 'like', active: false, reactionType, signal: 'fb:sweep_unliked' },
+              undefined,
+              preClickMeta
+            );
+            if (wasRecentFacebookLiveEvent('unlike', payload)) return true;
+            diagnostics.confirmedTransitions++;
+            diagnostics.lastSignalAt = new Date().toISOString();
+            markFacebookLiveEmitted(adapter, 'unlike', payload);
+            sendMessageWithRetry({ type: 'XAL_RECORD_EVENT', event: payload });
+            return true;
+          }
+        }
+        return false;
+      }
+
+      const activeMatch = findActiveFacebookReactionControl(
+        postContainer,
+        adapter,
+        preSnapshot.activeEls,
+        preSnapshot.activePostKeys
+      );
+      if (!activeMatch) return false;
+      const payload = buildEventPayload(
+        'like',
+        activeMatch.el,
+        { category: 'like', active: false, reactionType: activeMatch.state.reactionType, signal: 'fb:sweep_before' },
+        activeMatch.state,
+        undefined,
+        preClickMeta
+      );
+      if (wasRecentFacebookLiveLike(payload)) return true;
+      diagnostics.confirmedTransitions++;
+      diagnostics.lastSignalAt = new Date().toISOString();
+      markFacebookLiveEmitted(adapter, 'like', payload);
+      sendMessageWithRetry({ type: 'XAL_RECORD_EVENT', event: payload });
+      return true;
+    };
+
+    const observer = new MutationObserver(() => {
+      sawFallbackMutation = true;
+      if (checkSweep()) {
+        cleanup();
+      }
+    });
+
+    const timeoutId = window.setTimeout(() => {
+      checkSweep();
+      cleanup();
+    }, 3500);
+
+    const cleanup = () => {
+      observer.disconnect();
+      window.clearTimeout(timeoutId);
+      pendingFbFallbackControls.delete(clickable);
+    };
+
+    observer.observe(postContainer, {
       attributes: true,
       childList: true,
       subtree: true,
@@ -1477,19 +2526,268 @@
     return true;
   }
 
+  function cleanEditableText(raw) {
+    return String(raw || '')
+      .replace(/[\u200B-\u200D\uFEFF\u2060]/g, '')
+      .replace(/\u00A0/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function findFacebookCommentBoxAndInput(triggerEl, explicitEditor) {
+    const FB_COMMENT_INPUT_SELECTOR =
+      '[contenteditable="true"][role="textbox"], [contenteditable="plaintext-only"][role="textbox"], [contenteditable=""][role="textbox"], [data-lexical-editor="true"], [role="textbox"][aria-label*="comment" i], [role="textbox"][aria-label*="reply" i], [aria-label*="comment" i][contenteditable="true"], [aria-label*="reply" i][contenteditable="true"], [aria-label*="comment" i][contenteditable="plaintext-only"], [aria-label*="reply" i][contenteditable="plaintext-only"]';
+    const FB_STOP_CONTAINER_SELECTOR =
+      '[role="article"], [data-pagelet^="FeedUnit"], [data-pagelet*="FeedUnit"], [aria-posinset], [role="dialog"], [role="main"], main';
+    const FB_COMPOSER_SUBMIT_SELECTOR =
+      '#focused-state-composer-submit, [aria-label="Comment"][role="button"], [aria-label="Send"][role="button"], [aria-label="Reply"][role="button"], [aria-label="Post"][role="button"], button[aria-label="Comment"], button[aria-label="Send"], button[aria-label="Reply"]';
+
+    const directForm =
+      triggerEl.closest?.('form, [role="form"]') || null;
+    if (directForm) {
+      const foundInput =
+        explicitEditor ||
+        (typeof directForm.querySelector === 'function'
+          ? directForm.querySelector(FB_COMMENT_INPUT_SELECTOR) ||
+            directForm.querySelector('[contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]')
+          : null);
+      if (foundInput) {
+        return { commentBox: directForm, inputNode: foundInput };
+      }
+    }
+
+    let cur = triggerEl.parentElement || null;
+    let steps = 0;
+    while (cur && cur instanceof Element && steps < 7) {
+      if (typeof cur.matches === 'function' && cur.matches(FB_STOP_CONTAINER_SELECTOR)) {
+        break;
+      }
+      if (explicitEditor) {
+        if (typeof cur.querySelector === 'function' && cur.querySelector(FB_COMPOSER_SUBMIT_SELECTOR)) {
+          return { commentBox: cur, inputNode: explicitEditor };
+        }
+      } else if (typeof cur.querySelector === 'function') {
+        const foundInput =
+          cur.querySelector(FB_COMMENT_INPUT_SELECTOR) ||
+          cur.querySelector('[contenteditable="true"][role="textbox"], [contenteditable="plaintext-only"][role="textbox"]');
+        if (foundInput) {
+          return { commentBox: cur, inputNode: foundInput };
+        }
+      }
+      cur = cur.parentElement;
+      steps += 1;
+    }
+
+    const isExplicitComposerSubmit = Boolean(triggerEl.closest?.('#focused-state-composer-submit'));
+    const fallbackBox =
+      (explicitEditor || isExplicitComposerSubmit
+        ? triggerEl.closest?.('[role="article"], [aria-posinset], [role="dialog"]')
+        : triggerEl.closest?.('[role="dialog"]')) ||
+      triggerEl.parentElement ||
+      triggerEl;
+    const fallbackInput =
+      explicitEditor ||
+      (fallbackBox && typeof fallbackBox.querySelector === 'function'
+        ? fallbackBox.querySelector(FB_COMMENT_INPUT_SELECTOR)
+        : null);
+    return { commentBox: fallbackBox, inputNode: fallbackInput };
+  }
+
+  function tryWatchFacebookCommentSubmit(target, isKeySubmit = false) {
+    if (resolvePlatformObserver().id !== 'facebook') return false;
+    if (!target || typeof target.closest !== 'function') return false;
+
+    const FB_COMMENT_INPUT_SELECTOR =
+      '[contenteditable="true"][role="textbox"], [contenteditable="plaintext-only"][role="textbox"], [contenteditable=""][role="textbox"], [data-lexical-editor="true"], [role="textbox"][aria-label*="comment" i], [role="textbox"][aria-label*="reply" i], [aria-label*="comment" i][contenteditable="true"], [aria-label*="reply" i][contenteditable="true"], [aria-label*="comment" i][contenteditable="plaintext-only"], [aria-label*="reply" i][contenteditable="plaintext-only"]';
+    const FB_SUBMIT_SELECTOR =
+      '#focused-state-composer-submit [role="button"], #focused-state-composer-submit button, #focused-state-composer-submit, [aria-label="Comment"][role="button"], [aria-label="Send"][role="button"], [aria-label="Reply"][role="button"], [aria-label="Post"][role="button"], [aria-label="Submit"][role="button"], button[aria-label="Comment"], button[aria-label="Send"], button[aria-label="Reply"], button[aria-label="Post"], button[aria-label="Submit"]';
+
+    let submitControl = null;
+    if (!isKeySubmit) {
+      submitControl = target.closest(FB_SUBMIT_SELECTOR);
+      if (!submitControl) {
+        const labelledBtn = target.closest('[role="button"], button');
+        const btnAria = String(
+          labelledBtn?.getAttribute?.('aria-label') ||
+            labelledBtn?.querySelector?.('[aria-label]')?.getAttribute?.('aria-label') ||
+            ''
+        )
+          .trim()
+          .toLowerCase();
+        if (/^(?:comment|send|reply|post|submit)$/.test(btnAria)) {
+          submitControl = labelledBtn;
+        }
+      }
+    }
+
+    let editorEl = null;
+    if (isKeySubmit) {
+      editorEl = target.closest(FB_COMMENT_INPUT_SELECTOR);
+      if (!editorEl && target.isContentEditable) {
+        let root = target;
+        while (root.parentElement && root.parentElement.isContentEditable) {
+          root = root.parentElement;
+        }
+        editorEl = root;
+      }
+      if (editorEl) {
+        const edLabel = `${editorEl.getAttribute?.('aria-label') || ''} ${editorEl.getAttribute?.('aria-placeholder') || ''}`
+          .trim()
+          .toLowerCase();
+        if (/what's on your mind|create (?:a )?post|write something/.test(edLabel)) {
+          return false;
+        }
+        const isExplicitCommentField = /\b(?:comment|reply)\b/.test(edLabel);
+        const inFormOrPost = Boolean(
+          editorEl.closest?.('form, [role="form"]') || findFacebookExplicitPostContainer(editorEl)
+        );
+        if (!isExplicitCommentField && !inFormOrPost) {
+          return false;
+        }
+      }
+    }
+
+    if (!submitControl && !editorEl) return false;
+    if (submitControl) {
+      const disabledNode =
+        submitControl.getAttribute?.('disabled') !== null ||
+        submitControl.getAttribute?.('aria-disabled') === 'true' ||
+        submitControl.querySelector?.('[aria-disabled="true"]');
+      if (disabledNode) return false;
+    }
+
+    const { commentBox, inputNode } = findFacebookCommentBoxAndInput(submitControl || editorEl, editorEl);
+    if (!commentBox) return false;
+    if (pendingCommentBoxes.has(commentBox)) return true;
+
+    const commentText = cleanEditableText(extractReadableText(inputNode));
+    if (!commentText) return false;
+
+    const postMeta = extractFacebookPostMetadata(commentBox);
+    const targetKey = postMeta.postId || postMeta.postUrl || 'post';
+    const sigKey = `fb:${targetKey}:${hashSimple(commentText)}`;
+    const prevTs = recentCommentSignatures.get(sigKey);
+    if (prevTs && Date.now() - prevTs < 5000) return true;
+
+    pendingCommentBoxes.add(commentBox);
+    const scope =
+      findFacebookExplicitPostContainer(commentBox) ||
+      commentBox.closest?.('[role="article"], [aria-posinset], [role="dialog"], [role="main"], main') ||
+      commentBox.parentElement ||
+      commentBox;
+    const { accountUsername, accountDisplayName } = readFacebookLoggedInAccount();
+
+    const confirmSubmission = () => {
+      const stillConnected = inputNode && inputNode.isConnected !== false;
+      let remaining = stillConnected ? cleanEditableText(extractReadableText(inputNode)) : '';
+      if (remaining) {
+        const placeholder = String(inputNode.getAttribute?.('aria-placeholder') || '')
+          .trim()
+          .toLowerCase();
+        const remLower = remaining.toLowerCase();
+        if (
+          (placeholder && remLower === placeholder) ||
+          /^(?:write a (?:public )?(?:comment|reply)|comment as\b|reply to\b)/i.test(remaining)
+        ) {
+          remaining = '';
+        }
+      }
+      if (stillConnected && remaining.length > 0 && commentBox.isConnected !== false) {
+        return false;
+      }
+
+      const now = Date.now();
+      const nowIso = new Date(now).toISOString();
+      recentCommentSignatures.set(sigKey, now);
+      diagnostics.confirmedTransitions++;
+      diagnostics.lastSignalAt = nowIso;
+
+      const payload = {
+        id: createEventId(),
+        platform: 'facebook',
+        eventType: 'comment',
+        sourceOrigin: 'live_extension',
+        accountUsername,
+        accountDisplayName,
+        postId: postMeta.postId,
+        postUrl: postMeta.postUrl,
+        postText: commentText,
+        postAuthorHandle: postMeta.postAuthorHandle,
+        postAuthorName: postMeta.postAuthorName,
+        targetUsername: null,
+        targetDisplayName: null,
+        targetUrl: null,
+        activityAt: nowIso,
+        capturedAt: nowIso,
+        sourceBrowser: detectBrowserName(navigator.userAgent),
+        dedupeKey: `live:facebook:comment:${postMeta.postId || hashSimple(String(targetKey))}:${hashSimple(commentText)}:${Math.floor(now / 2000)}`,
+        rawMeta: JSON.stringify({
+          platform: 'facebook',
+          targetKind: 'comment',
+          beforeSignal: 'fb:comment_submit',
+          afterSignal: 'fb:commented',
+          pageUrl: window.location.href,
+        }),
+      };
+
+      sendMessageWithRetry({ type: 'XAL_RECORD_EVENT', event: payload });
+      return true;
+    };
+
+    const observer = new MutationObserver(() => {
+      if (confirmSubmission()) {
+        cleanup();
+      }
+    });
+
+    const timeoutId = window.setTimeout(() => {
+      confirmSubmission();
+      cleanup();
+    }, 4500);
+
+    const cleanup = () => {
+      observer.disconnect();
+      window.clearTimeout(timeoutId);
+      pendingCommentBoxes.delete(commentBox);
+    };
+
+    observer.observe(scope, {
+      attributes: true,
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    return true;
+  }
+
   function handlePreAction(event) {
     if (Date.now() < observerSuppressedUntil) return;
+    const target = event?.target?.nodeType === 3 ? event.target.parentElement : event?.target;
+    if (!target) return;
     const adapter = resolvePlatformObserver();
-    if (adapter.id === 'youtube' && tryWatchYouTubeCommentSubmit(event.target, false)) {
+    if (adapter.id === 'facebook') {
+      updateFacebookAnchor(target);
+      if (tryWatchFacebookCommentSubmit(target, false)) {
+        return;
+      }
+    }
+    if (adapter.id === 'youtube' && tryWatchYouTubeCommentSubmit(target, false)) {
       return;
     }
-    const control = findActionControl(event.target, adapter);
-    if (!control) return;
+    const control = findActionControl(target, adapter);
+    if (!control) {
+      if (adapter.id === 'facebook') {
+        watchFacebookFallbackClick(target, adapter);
+      }
+      return;
+    }
     if (pendingTransitions.has(control)) return;
     const signals = readSignals(control);
     const state = signals ? adapter.classifyControlState(signals) : null;
     if (!state) {
-      if (control.closest('article[data-testid="tweet"]')) {
+      if (adapter.id === 'facebook') {
+        watchFacebookFallbackClick(target, adapter);
+      } else if (control.closest('article[data-testid="tweet"]')) {
         diagnostics.unclassifiedButtonClicks++;
       }
       return;
@@ -1498,10 +2796,16 @@
     watchControlTransition(control, state, adapter);
   }
 
-  function detectXCatchupPageKind() {
+  function detectCatchupPageKind() {
     const adapter = resolvePlatformObserver();
-    if (adapter.id !== 'x') return null;
     const path = (window.location?.pathname || '').toLowerCase();
+    if (adapter.id === 'facebook') {
+      if (/^\/saved(?:$|\/)/i.test(path)) return 'saved';
+      if (/^\/(?:following|pages)(?:$|\/)/i.test(path)) return 'following';
+      if (/^\/allactivity(?:$|\/)/i.test(path) || /\/allactivity(?:$|\/)/i.test(path)) return 'activity';
+      return null;
+    }
+    if (adapter.id !== 'x') return null;
     if (/^\/i\/bookmarks(?:$|\/)/i.test(path)) {
       return 'bookmarks';
     }
@@ -1530,7 +2834,7 @@
       return { found: 0, likes: 0, bookmarks: 0, follows: 0, pageKind: null };
     }
     const adapter = resolvePlatformObserver();
-    const pageKind = adapter.id === 'x' ? detectXCatchupPageKind() : null;
+    const pageKind = detectCatchupPageKind();
     const events = [];
     let likes = 0;
     let bookmarks = 0;
@@ -1544,8 +2848,11 @@
         const state = signals ? adapter.classifyControlState(signals) : null;
         if (state?.category !== 'like' || !state.active) continue;
         const postMeta = adapter.extractPostMetadata(btn);
-        const cacheKey = `${adapter.id}:like:${postMeta.postId}`;
-        if (!postMeta.postId || scannedCatchupKeys.has(cacheKey)) continue;
+        const dedupeTarget =
+          postMeta.postId ||
+          (adapter.id === 'facebook' && postMeta.postUrl ? `url:${postMeta.postUrl.toLowerCase()}` : null);
+        const cacheKey = `${adapter.id}:like:${dedupeTarget}`;
+        if (!dedupeTarget || scannedCatchupKeys.has(cacheKey)) continue;
         scannedCatchupKeys.add(cacheKey);
         diagnostics.confirmedTransitions++;
         diagnostics.lastSignalAt = new Date().toISOString();
@@ -1554,9 +2861,89 @@
           buildEventPayload(
             'like',
             btn,
-            { signal: 'scan:unlike' },
-            { signal: `${adapter.id}:liked` },
-            `sync:${adapter.id}:like:post:${postMeta.postId}`
+            { signal: 'scan:unlike', reactionType: state.reactionType },
+            { signal: `${adapter.id}:liked`, reactionType: state.reactionType },
+            postMeta.postId
+              ? `sync:${adapter.id}:like:post:${postMeta.postId}`
+              : `sync:${adapter.id}:like:url:${hashSimple(postMeta.postUrl || '')}`
+          )
+        );
+      }
+    }
+
+    if (!likesOnly && adapter.id === 'facebook') {
+      const savedControls =
+        document.querySelectorAll('[aria-label*="Unsave" i], [aria-label*="Remove from saved" i]') || [];
+      for (const btn of savedControls) {
+        const postMeta = extractFacebookPostMetadata(btn);
+        const dedupeTarget =
+          postMeta.postId || (postMeta.postUrl ? `url:${postMeta.postUrl.toLowerCase()}` : null);
+        const cacheKey = `facebook:bookmark:${dedupeTarget}`;
+        if (!dedupeTarget || scannedCatchupKeys.has(cacheKey)) continue;
+        scannedCatchupKeys.add(cacheKey);
+        diagnostics.confirmedTransitions++;
+        diagnostics.lastSignalAt = new Date().toISOString();
+        bookmarks += 1;
+        events.push(
+          buildEventPayload(
+            'bookmark',
+            btn,
+            { signal: 'scan:unsave' },
+            { signal: 'fb:saved' },
+            postMeta.postId
+              ? `sync:facebook:bookmark:post:${postMeta.postId}`
+              : `sync:facebook:bookmark:url:${hashSimple(postMeta.postUrl || '')}`
+          )
+        );
+      }
+
+      if (pageKind === 'saved') {
+        const savedLinks = document.querySelectorAll('a[href*="/posts/"], a[href*="/reel/"], a[href*="/watch/"], a[href*="story_fbid="], a[href*="fbid="], a[href*="/photos/"]') || [];
+        for (const a of savedLinks) {
+          const parsed = parseFacebookUrl(a.getAttribute?.('href') || '');
+          const dedupeTarget =
+            parsed.postId || (parsed.postUrl ? `url:${parsed.postUrl.toLowerCase()}` : null);
+          const cacheKey = `facebook:bookmark:${dedupeTarget}`;
+          if (!dedupeTarget || scannedCatchupKeys.has(cacheKey)) continue;
+          scannedCatchupKeys.add(cacheKey);
+          diagnostics.confirmedTransitions++;
+          diagnostics.lastSignalAt = new Date().toISOString();
+          bookmarks += 1;
+          events.push(
+            buildEventPayload(
+              'bookmark',
+              a,
+              { signal: 'scan:saved_list' },
+              { signal: 'fb:saved' },
+              parsed.postId
+                ? `sync:facebook:bookmark:post:${parsed.postId}`
+                : `sync:facebook:bookmark:url:${hashSimple(parsed.postUrl || '')}`
+            )
+          );
+        }
+      }
+
+      const followingControls =
+        document.querySelectorAll('[aria-label^="Following" i], [aria-label^="Unfollow" i]') || [];
+      for (const btn of followingControls) {
+        const signals = readSignals(btn);
+        const state = signals ? classifyFacebookControlState(signals) : null;
+        if (state?.category !== 'follow' || !state.active) continue;
+        const target = extractFacebookFollowTarget(btn);
+        const handleLower = (target?.targetUsername || '').trim().toLowerCase();
+        const cacheKey = `facebook:follow:${handleLower}`;
+        if (!handleLower || scannedCatchupKeys.has(cacheKey)) continue;
+        scannedCatchupKeys.add(cacheKey);
+        diagnostics.confirmedTransitions++;
+        diagnostics.lastSignalAt = new Date().toISOString();
+        follows += 1;
+        events.push(
+          buildEventPayload(
+            'follow',
+            btn,
+            { signal: 'scan:unfollow' },
+            { signal: 'fb:following' },
+            `sync:facebook:follow:user:${handleLower}`
           )
         );
       }
@@ -1622,7 +3009,7 @@
 
   let catchupScanTimer = null;
   function scheduleCatchupPageScan() {
-    if (!detectXCatchupPageKind()) return;
+    if (!detectCatchupPageKind()) return;
     if (catchupScanTimer) return;
     catchupScanTimer = window.setTimeout(() => {
       catchupScanTimer = null;
@@ -1645,17 +3032,34 @@
     });
   }
 
+  const onPointerOver = (e) => {
+    if (resolvePlatformObserver().id === 'facebook') {
+      updateFacebookAnchor(e.target);
+    }
+  };
+
   const onKeyDown = (e) => {
-    const target = e.target;
+    const rawTarget = e.target;
+    const target = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentElement : rawTarget;
     const isEditable =
-      target &&
-      typeof target.closest === 'function' &&
-      Boolean(target.closest('input, textarea, [contenteditable="true"]'));
-    if (isEditable && (e.ctrlKey || e.metaKey) && e.key === 'Enter' && resolvePlatformObserver().id === 'youtube') {
+      Boolean(target?.isContentEditable) ||
+      Boolean(
+        target &&
+          typeof target.closest === 'function' &&
+          target.closest(
+            'input, textarea, [contenteditable="true"], [contenteditable="plaintext-only"], [contenteditable=""], [role="textbox"], [data-lexical-editor="true"]'
+          )
+      );
+    const platformId = resolvePlatformObserver().id;
+    if (isEditable && (e.ctrlKey || e.metaKey) && e.key === 'Enter' && platformId === 'youtube') {
       tryWatchYouTubeCommentSubmit(target, true);
       return;
     }
-    if (!isEditable && (e.key === 'l' || e.key === 'L') && resolvePlatformObserver().id === 'x') {
+    if (isEditable && !e.shiftKey && e.key === 'Enter' && platformId === 'facebook') {
+      tryWatchFacebookCommentSubmit(target, true);
+      return;
+    }
+    if (!isEditable && (e.key === 'l' || e.key === 'L') && platformId === 'x') {
       const focusedArticle = document.activeElement?.closest?.('article[data-testid="tweet"], article, [role="article"]');
       const likeBtn = focusedArticle?.querySelector?.('[data-testid="like"], [data-testid="unlike"]');
       if (likeBtn) {
@@ -1668,6 +3072,7 @@
     }
   };
 
+  document.addEventListener('pointerover', onPointerOver, true);
   document.addEventListener('pointerdown', handlePreAction, true);
   document.addEventListener('click', handlePreAction, true);
   document.addEventListener('keydown', onKeyDown, true);
@@ -2025,6 +3430,7 @@
   }, 30000);
 
   window.__memorSightCleanup = () => {
+    document.removeEventListener?.('pointerover', onPointerOver, true);
     document.removeEventListener?.('pointerdown', handlePreAction, true);
     document.removeEventListener?.('click', handlePreAction, true);
     document.removeEventListener?.('keydown', onKeyDown, true);
