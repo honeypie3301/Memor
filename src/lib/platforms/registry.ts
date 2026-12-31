@@ -97,6 +97,15 @@ registerSocialPlatform({
   ],
 });
 
+registerSocialPlatform({
+  id: 'discord',
+  label: 'Discord',
+  hostPatterns: ['https://discord.com/*'],
+  archiveSupport: true,
+  liveExtensionSupport: true,
+  supportedEvents: ['comment', 'like', 'unlike', 'follow', 'unfollow'],
+});
+
 export function getRegisteredPlatforms(): RegisteredSocialPlatform[] {
   return Array.from(platformRegistry.values());
 }

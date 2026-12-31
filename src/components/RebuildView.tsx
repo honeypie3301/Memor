@@ -16,6 +16,7 @@ import {
   formatEtaDuration,
 } from '../lib/rebuildLogic';
 import { REQUIRED_EXTENSION_VERSION, isVersionOlder } from '../lib/buildInfo';
+import { getPlatformLabel } from '../lib/platforms/registry';
 import { SharpCheckbox } from './SharpCheckbox';
 import { SharpSelect, type SelectOption } from './SharpSelect';
 import type {
@@ -179,7 +180,10 @@ export function RebuildView({ onRefreshParent }: RebuildViewProps) {
     return () => window.clearInterval(id);
   }, [shouldPoll, loadState]);
 
-  const detectedHandle = state?.account.handle?.trim().replace(/^@+/, '').toLowerCase() || '';
+  const platform = scope.platform ?? 'x';
+  const detectedHandle = (state?.account.platform || 'x') === platform
+    ? state?.account.handle?.trim().replace(/^@+/, '').toLowerCase() || ''
+    : '';
   const extensionOutdated = isVersionOlder(
     state?.account.extensionVersion ?? null,
     REQUIRED_EXTENSION_VERSION
@@ -206,7 +210,7 @@ export function RebuildView({ onRefreshParent }: RebuildViewProps) {
     setErrorMsg(null);
     setConfirmedChecked(false);
     try {
-      const next = await desktopBridge.requestXAccountCheck();
+      const next = await desktopBridge.requestXAccountCheck(platform);
       setState(next);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Account check failed.');
@@ -387,7 +391,7 @@ export function RebuildView({ onRefreshParent }: RebuildViewProps) {
             Account Rebuild
           </h2>
           <p className="mt-1 text-xs text-neutral-400">
-            Restore saved X follows, bookmarks, and likes through Memor Sight using normal page controls (no X API). Order: Follows → Bookmarks → Likes.
+            Restore saved activity on one platform at a time. Memor Sight uses your signed-in browser and checks each action before moving on.
           </p>
         </div>
         <button
@@ -508,7 +512,7 @@ export function RebuildView({ onRefreshParent }: RebuildViewProps) {
                 </button>
               </div>
               <p className="text-[11px] text-neutral-400 leading-relaxed">
-                Applies immediately mid-rebuild. Turning ON cancels local cooldown waits right away; turning OFF re-engages rolling 15m/1h/24h caps. Hard X warnings, verification prompts, account mismatches, and closed tabs always pause.
+                Applies immediately mid-rebuild. Turning ON cancels local cooldown waits right away; turning OFF re-engages rolling 15m/1h/24h caps. Platform warnings, verification prompts, account mismatches, and closed tabs always pause.
               </p>
               <div className="pt-1 flex items-center gap-2">
                 <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-neutral-500">
@@ -756,6 +760,23 @@ export function RebuildView({ onRefreshParent }: RebuildViewProps) {
         </div>
 
         <div className="p-4 space-y-5">
+          <div className="flex flex-wrap items-center gap-3">
+            <SharpSelect
+              ariaLabel="Restoration platform"
+              value={platform}
+              options={['x', 'bsky', 'youtube', 'facebook', 'discord'].map((id) => ({ value: id, label: getPlatformLabel(id) }))}
+              onChange={(id) => {
+                setScope((current) => ({ ...current, platform: id, sourceAccount: '' }));
+                setConfirmedChecked(false);
+                setConfirmHandleInput('');
+              }}
+            />
+            <SharpCheckbox
+              checked={Boolean(scope.foreground)}
+              label="Show browser tab"
+              onChange={(foreground) => setScope((current) => ({ ...current, foreground }))}
+            />
+          </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div className="space-y-2">
               <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-neutral-400">
@@ -764,17 +785,19 @@ export function RebuildView({ onRefreshParent }: RebuildViewProps) {
               <div className="flex flex-col items-start gap-2 text-xs text-neutral-200">
                 <SharpCheckbox
                   checked={scope.includeFollows}
-                  label="Follows (1st)"
+                  label={platform === 'discord' ? 'Friends' : 'Follows (1st)'}
                   onChange={(checked) => setScope((s) => ({ ...s, includeFollows: checked }))}
                 />
                 <SharpCheckbox
                   checked={scope.includeBookmarks}
                   label="Bookmarks (2nd)"
+                  disabled={platform === 'discord'}
                   onChange={(checked) => setScope((s) => ({ ...s, includeBookmarks: checked }))}
                 />
                 <SharpCheckbox
                   checked={scope.includeLikes}
                   label="Likes (3rd)"
+                  disabled={platform === 'discord'}
                   onChange={(checked) => setScope((s) => ({ ...s, includeLikes: checked }))}
                 />
               </div>
@@ -836,7 +859,7 @@ export function RebuildView({ onRefreshParent }: RebuildViewProps) {
                 >
                   Ignore local rate-limit guardrails{' '}
                   <span className="text-neutral-500">
-                    (faster; hard X safety notices still pause)
+                    (faster; platform safety notices still pause)
                   </span>
                 </button>
               </div>
@@ -938,7 +961,7 @@ export function RebuildView({ onRefreshParent }: RebuildViewProps) {
             <div className="flex flex-wrap items-center gap-3 pt-1">
               <input
                 type="text"
-                aria-label="Confirm destination X handle"
+                aria-label="Confirm destination account handle"
                 placeholder="@handle"
                 value={confirmHandleInput}
                 onChange={(e) => setConfirmHandleInput(e.target.value)}

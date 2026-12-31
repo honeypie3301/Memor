@@ -1,6 +1,8 @@
 import { useRef, useState } from 'react';
 import { desktopBridge } from '../desktopBridge';
 import { downloadWindowsBuilder } from '../windowsLauncher';
+import { DISCORD_PACING_OPTIONS, readDiscordDelay, saveDiscordDelay } from '../lib/discordPreferences';
+import { SharpSelect } from './SharpSelect';
 import { SharpCheckbox } from './SharpCheckbox';
 import type { BridgeConfig, DatabaseInfo, DeduplicateResult, DesktopPrefs } from '../types/activity';
 
@@ -35,6 +37,7 @@ export function SettingsView({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [deduping, setDeduping] = useState(false);
   const isDesktop = desktopBridge.isDesktop();
+  const [discordDelay, setDiscordDelay] = useState(readDiscordDelay);
 
   const handleIntegrity = async () => {
     const res = await desktopBridge.checkDbIntegrity();
@@ -115,6 +118,24 @@ export function SettingsView({
           </div>
         </div>
       </section>
+
+      {isDesktop && (
+        <section className="border border-neutral-800 bg-black p-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-xs font-medium text-neutral-200">Discord message management</h3>
+            <p className="mt-1 text-xs text-neutral-400">Default delay between confirmed Discord edits or deletes.</p>
+          </div>
+          <SharpSelect
+            ariaLabel="Default Discord management delay"
+            value={discordDelay}
+            options={DISCORD_PACING_OPTIONS}
+            onChange={(value) => {
+              if (saveDiscordDelay(value)) setDiscordDelay(value);
+              else setStatusMsg('Could not save the Discord delay.');
+            }}
+          />
+        </section>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <section className="border border-neutral-800 bg-black p-4 space-y-3">

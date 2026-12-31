@@ -14,6 +14,13 @@ Local-first social activity archiver for Windows paired with the **Memor Sight**
 - **Extensible Multi-Platform Architecture**: Designed around platform adapters (`platform` SQLite column + automatic migration, `src/lib/platforms/registry.ts`, and `PLATFORM_OBSERVERS` inside `extension/content/xObserver.js`) so additional social networks can be plugged in alongside X.
 - **Portable Windows Builder**: Self-contained `build_memor_tauri.bat` compiles `Memor.exe` from any folder.
 
+## Discord
+
+- Open a Discord channel, DM, or Friends page, choose a scope in Memor Sight, and click **Scan Open Page**. The scan covers records Discord has already loaded in that tab. For older messages, import your Discord Data Package ZIP.
+- Choose a channel, DM, or server in the scope picker, then click **Search my history**. Memor Sight verifies your signed-in Discord user ID, pages through Discord’s search, and queues each batch as it goes. Use **Pause** or **Resume** in the popup. If search stalls, it can scroll back in the open channel. A server-wide scan remains incomplete if only its open channel could be scrolled.
+- In Activity, select authored Discord message records to edit or delete them on Discord. Memor reuses an open Discord tab, checks account ownership and selected text, and preserves the original message, revisions, and confirmed deletion in the timeline. **Delete locally** removes the selected Memor records. Automatic edits use the browser debugger permission to submit the focused Discord editor, then detach.
+- Restoration runs one platform at a time. Choose the platform, verify its signed-in account, and turn on **Show browser tab** to watch the run. Discord uses stored usernames to send friend requests.
+
 ## Adding Another Social Platform
 
 1. **Frontend & Archive Adapter**: Register a `RegisteredSocialPlatform` via `registerSocialPlatform(...)` in `src/lib/platforms/registry.ts` with host patterns, supported events, and an optional `archiveParser`. Filters (`ActivityFilter.platform`), badges, and CSV/JSON exports automatically include newly registered platforms.

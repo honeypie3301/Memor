@@ -218,6 +218,8 @@ export function parseRawMeta(rawMeta: string | null | undefined): {
   hasMedia: boolean;
   quotedPostUrl: string | null;
   reactionType: string | null;
+  discordAction?: string;
+  discordLocation?: string;
 } {
   if (!rawMeta) return { hasMedia: false, quotedPostUrl: null, reactionType: null };
   try {
@@ -233,6 +235,10 @@ export function parseRawMeta(rawMeta: string | null | undefined): {
           ? parsed.quotedPostUrl
           : null,
       reactionType,
+      ...(typeof parsed.discordAction === 'string' ? {
+        discordAction: parsed.discordAction,
+        discordLocation: [parsed.guildLabel, parsed.channelLabel].filter((value) => typeof value === 'string' && value.trim()).join(' / '),
+      } : {}),
     };
   } catch {
     return { hasMedia: false, quotedPostUrl: null, reactionType: null };
@@ -518,6 +524,7 @@ function normalizeGenericPostUrl(url: string | null | undefined): string | null 
 
 export function buildCanonicalActivityKey(ev: ActivityEvent): string {
   const normPlatform = normalizePlatformId(ev.platform);
+  if (normPlatform === 'discord') return `id:${ev.id}`;
   const normEvent = ev.eventType.trim().toLowerCase();
 
   if (normEvent === 'follow' || normEvent === 'unfollow') {

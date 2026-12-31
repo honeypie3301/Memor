@@ -32,13 +32,14 @@ export default defineConfig(() => {
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
     optimizeDeps: {
-      include: ['react', 'react-dom', 'react-dom/client', 'lucide-react'],
+      include: ['react', 'react-dom', 'react-dom/client'],
     },
     resolve: {
       dedupe: ['react', 'react-dom'],
-      alias: {
-        '@': path.resolve(import.meta.dirname, '.'),
-      },
+      alias: [
+        {find: /^lucide-react$/, replacement: path.resolve(import.meta.dirname, 'src/lib/icons.ts')},
+        {find: '@', replacement: path.resolve(import.meta.dirname, '.')},
+      ],
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

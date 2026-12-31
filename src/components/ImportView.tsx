@@ -78,7 +78,7 @@ export function ImportView({ importRuns, progress, onImportComplete }: ImportVie
             Import Archive
           </h2>
           <p className="mt-1 text-xs text-neutral-400">
-            Import downloaded X or Facebook archive ZIPs, or extracted files such as{' '}
+            Import downloaded X, Facebook, or Discord archive ZIPs, or extracted files such as{' '}
             <code className="font-mono text-[0.875em] px-1 py-0.5 border bg-neutral-900 text-neutral-100 border-neutral-800">
               like.js
             </code>{' '}

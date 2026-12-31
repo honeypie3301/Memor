@@ -1,5 +1,5 @@
 (() => {
-  const OBSERVER_VERSION = '2026-12-31-fb4';
+  const OBSERVER_VERSION = '2026-12-31-discord-restoration';
   const runtimeId = typeof chrome !== 'undefined' && chrome.runtime ? chrome.runtime.id || 'mock' : 'none';
   const guardKey = `${runtimeId}:${OBSERVER_VERSION}`;
   if (window.__memorSightGuard === guardKey) {
@@ -3289,6 +3289,153 @@
     return null;
   }
 
+  const rebuildWait = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
+
+  async function readRestorationAccount(platform) {
+    const adapter = resolvePlatformObserver();
+    if (adapter.id !== platform) return { handle: null, safetyIssue: 'account_mismatch' };
+    if (platform === 'x') return readXAccountForRebuild();
+    const safetyIssue = otherRestorationSafety();
+    if (safetyIssue) return { handle: null, safetyIssue };
+    if (platform === 'bsky') {
+      const profile = Array.from(document.querySelectorAll('a[href^="/profile/"]')).find((link) =>
+        link.getAttribute('data-testid') === 'profileTab' ||
+        /^(?:my )?profile$/i.test(link.getAttribute('aria-label') || '') ||
+        (link.closest('nav') && /^profile$/i.test(link.textContent?.trim() || '')));
+      const handle = /^\/profile\/([^/?#]+)/.exec(profile?.getAttribute('href') || '')?.[1];
+      return { handle: handle || null };
+    }
+    if (platform === 'youtube') {
+      const channelHandle = () => document.querySelector('ytd-active-account-header-renderer #channel-handle')?.textContent?.trim();
+      let handle = channelHandle();
+      const avatar = document.querySelector('ytd-masthead #avatar-btn');
+      if (!handle && avatar) {
+        avatar.click();
+        for (let attempt = 0; attempt < 12 && !handle; attempt++) {
+          await rebuildWait(150);
+          handle = channelHandle();
+        }
+        avatar.click();
+      }
+      return { handle: handle || null };
+    }
+    return { handle: adapter.readLoggedInAccount().accountUsername };
+  }
+
+  function otherRestorationSafety() {
+    if (document.querySelector('iframe[src*="captcha"], iframe[src*="challenge"], input[name="captcha"]')) {
+      return 'verification_required';
+    }
+    if (/\/(?:login|checkpoint|signin)(?:\/|$)/i.test(window.location.pathname) ||
+        window.location.hostname === 'accounts.google.com') return 'logged_out';
+    const notice = Array.from(document.querySelectorAll('[role="alert"], [role="alertdialog"], [role="dialog"]'))
+      .map((node) => node.textContent || '').join(' ');
+    if (/too many requests|rate limit|temporarily blocked|try again later/i.test(notice)) return 'rate_limit';
+    if (/verify (?:your identity|your account|you are human)|security check/i.test(notice)) return 'verification_required';
+    return null;
+  }
+
+  function genericRestorationControl(adapter, message) {
+    const { actionType, postId } = message;
+    const selector = adapter.categorySelectors[actionType];
+    if (!selector) return null;
+    const scope = document.querySelector('main, [role="main"]') || document;
+    for (const node of scope.querySelectorAll(selector)) {
+      if (node.closest('aside, ytd-watch-next-secondary-results-renderer, ytd-comments, [aria-label="Suggested for you"]')) continue;
+      const signals = readSignals(node);
+      const state = signals && adapter.classifyControlState(signals);
+      if (state?.category !== actionType) continue;
+      if (adapter.id === 'bsky' && actionType !== 'follow') {
+        const post = node.closest('[data-testid^="feedItem"], [data-testid="postThreadItem"], article');
+        if (!post) continue;
+        const anchor = Array.from(post.querySelectorAll('a[href*="/post/"]')).find((link) =>
+          parseBskyPostUrl(link.getAttribute('href')).postId === postId);
+        if (!anchor && (!post.matches('[data-testid="postThreadItem"]') ||
+          parseBskyPostUrl(window.location.pathname).postId !== postId)) continue;
+      }
+      if (adapter.id === 'facebook' && actionType !== 'follow') {
+        const meta = adapter.extractPostMetadata(node);
+        if (postId ? meta.postId !== postId : meta.postUrl !== message.targetUrl) continue;
+      }
+      if (adapter.id === 'youtube' && actionType !== 'follow' && parseYouTubeUrlInfo().postId !== postId) continue;
+      return { el: node, applied: state.active };
+    }
+    return null;
+  }
+
+  function findWatchLater() {
+    const rows = document.querySelectorAll('ytd-playlist-add-to-option-renderer, [role="menuitemcheckbox"]');
+    for (const row of rows) {
+      if (!/^watch later$/i.test((row.querySelector('#label, #title')?.textContent || row.textContent || '').trim())) continue;
+      const checkbox = row.matches('[role="menuitemcheckbox"]') ? row : row.querySelector('[role="checkbox"], tp-yt-paper-checkbox, input[type="checkbox"]');
+      if (!checkbox) continue;
+      return { el: checkbox, applied: checkbox.checked || checkbox.hasAttribute('checked') || checkbox.getAttribute('aria-checked') === 'true' };
+    }
+    return null;
+  }
+
+  async function genericRestoration(message) {
+    const adapter = resolvePlatformObserver();
+    const { platform, actionType, verifyOnly } = message;
+    const { handle, safetyIssue } = await readRestorationAccount(platform);
+    const result = { accountHandle: handle || null };
+    if (safetyIssue || !handle) return { ...result, outcome: 'failed', safetyIssue: safetyIssue || 'logged_out' };
+    if (normalizeRebuildHandle(handle) !== normalizeRebuildHandle(message.expectedAccount)) {
+      return { ...result, outcome: 'failed', safetyIssue: 'account_mismatch' };
+    }
+    // Only activate a control after the browser has landed on the explicitly queued target.
+    const actual = new URL(window.location.href);
+    const target = new URL(message.targetUrl);
+    if (actual.hostname !== target.hostname || actual.pathname.replace(/\/$/, '') !== target.pathname.replace(/\/$/, '') ||
+        (target.searchParams.has('v') && target.searchParams.get('v') !== actual.searchParams.get('v')) ||
+        (target.searchParams.has('id') && target.searchParams.get('id') !== actual.searchParams.get('id'))) {
+      return { ...result, outcome: 'unavailable', detail: 'The platform redirected away from the saved target.' };
+    }
+
+    const watchLater = platform === 'youtube' && actionType === 'bookmark';
+    const findControl = () => watchLater ? findWatchLater() : genericRestorationControl(adapter, message);
+    let control = findControl();
+    if (!control && watchLater) {
+      const save = document.querySelector('#top-level-buttons-computed button[aria-label="Save" i], ytd-watch-metadata button[aria-label="Save to playlist" i]');
+      save?.click();
+    }
+    if (!control && platform === 'facebook' && actionType === 'bookmark') {
+      const posts = document.querySelectorAll('[role="article"], [data-pagelet^="FeedUnit"]');
+      const post = Array.from(posts).find((node) => {
+        const meta = adapter.extractPostMetadata(node);
+        return message.postId ? meta.postId === message.postId : meta.postUrl === message.targetUrl;
+      });
+      post?.querySelector('[aria-label*="Actions for this post" i], [aria-label="More options" i]')?.click();
+      for (let n = 0; n < 10 && !control; n++) {
+        await rebuildWait(150);
+        for (const node of document.querySelectorAll('[role="menu"] [role="menuitem"]')) {
+          const label = node.textContent?.trim() || '';
+          if (/^(?:save|unsave|remove from saved)\b/i.test(label)) {
+            control = { el: node, applied: /^(?:unsave|remove from saved)\b/i.test(label) };
+            break;
+          }
+        }
+      }
+    }
+    for (let n = 0; n < 10 && !control; n++) {
+      await rebuildWait(150);
+      control = findControl();
+    }
+    if (!control) return { ...result, outcome: 'failed', detail: 'The exact target control could not be verified.' };
+    if (control.applied || verifyOnly) return { ...result, outcome: control.applied ? 'already_applied' : 'not_applied' };
+    observerSuppressedUntil = Date.now() + 7000;
+    control.el.click();
+    for (let n = 0; n < 20; n++) {
+      await rebuildWait(200);
+      const issue = otherRestorationSafety();
+      if (issue) return { ...result, outcome: 'failed', safetyIssue: issue };
+      if (findControl()?.applied) return { ...result, outcome: 'completed' };
+      if (platform === 'facebook' && actionType === 'bookmark' && Array.from(document.querySelectorAll('[role="alert"], [role="status"]'))
+        .some((node) => /(?:post|link|video) saved|saved to/i.test(node.textContent || ''))) return { ...result, outcome: 'completed' };
+    }
+    return { ...result, outcome: 'failed', detail: 'The changed state could not be verified.' };
+  }
+
   function readXAccountForRebuild() {
     if (resolvePlatformObserver().id !== 'x') {
       return { handle: null, displayName: null, safetyIssue: null };
@@ -3395,11 +3542,15 @@
       return false;
     }
     if (message?.type === 'XAL_REBUILD_READ_ACCOUNT') {
-      sendResponse(readXAccountForRebuild());
-      return false;
+      if (!message.platform || message.platform === 'x') {
+        sendResponse(readXAccountForRebuild());
+        return false;
+      }
+      readRestorationAccount(message.platform).then(sendResponse).catch(() => sendResponse({ handle: null }));
+      return true;
     }
     if (message?.type === 'XAL_REBUILD_INSPECT_AND_APPLY') {
-      handleRebuildInspectAndApply(message)
+      (message.platform && message.platform !== 'x' ? genericRestoration(message) : handleRebuildInspectAndApply(message))
         .then(sendResponse)
         .catch((err) =>
           sendResponse({

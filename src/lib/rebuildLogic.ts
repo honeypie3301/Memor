@@ -72,6 +72,8 @@ export const REBUILD_PACING_CONFIG: Record<RebuildPacingPreset, PacingPresetSpec
 };
 
 export const DEFAULT_REBUILD_SCOPE: RebuildScope = {
+  platform: 'x',
+  foreground: false,
   includeFollows: true,
   includeBookmarks: true,
   includeLikes: true,
@@ -215,6 +217,21 @@ export function computeRebuildCounts(items: RebuildItem[]): RebuildCounts {
   return counts;
 }
 
+function isRestorationTarget(platform: string, follow: boolean, raw: string): boolean {
+  let url: URL;
+  try { url = new URL(raw); } catch { return false; }
+  if (url.protocol !== 'https:') return false;
+  const { hostname, pathname } = url;
+  if (platform === 'discord') return follow && hostname === 'discord.com' && /^\/users\/\d{1,20}$/.test(pathname);
+  if (platform === 'bsky') return hostname === 'bsky.app' && (follow ? /^\/profile\/[^/]+$/ : /^\/profile\/[^/]+\/post\/[^/]+$/).test(pathname);
+  if (platform === 'youtube') {
+    return hostname === 'www.youtube.com' && (follow ? /^\/(?:@|channel\/)/.test(pathname)
+      : (pathname === '/watch' && url.searchParams.has('v')) || pathname.startsWith('/shorts/'));
+  }
+  return platform === 'facebook' && ['www.facebook.com', 'web.facebook.com', 'facebook.com'].includes(hostname) &&
+    pathname !== '/' && pathname !== '/l.php';
+}
+
 export function buildRebuildQueueFromEvents(
   events: ActivityEvent[],
   scope: RebuildScope,
@@ -222,11 +239,12 @@ export function buildRebuildQueueFromEvents(
   ignoreRateLimitGuardrails = false,
   nowMs: number = Date.now()
 ): RebuildPreview {
+  const platform = scope.platform ?? 'x';
   const sourceAccountsSet = new Set<string>();
   const sourceAccountFilter = normalizeHandle(scope.sourceAccount);
 
   for (const ev of events) {
-    if ((ev.platform || 'x') !== 'x') continue;
+    if ((ev.platform || 'x') !== platform) continue;
     const acc = normalizeHandle(ev.accountUsername);
     if (acc) sourceAccountsSet.add(acc);
   }
@@ -246,7 +264,7 @@ export function buildRebuildQueueFromEvents(
   let totalMatchedEvents = 0;
 
   for (const ev of events) {
-    if ((ev.platform || 'x') !== 'x') continue;
+    if ((ev.platform || 'x') !== platform) continue;
     if (ev.sourceOrigin === 'live_extension' && !scope.includeLiveExtension) continue;
     if (ev.sourceOrigin === 'archive_import' && !scope.includeArchiveImport) continue;
     if (sourceAccountFilter && normalizeHandle(ev.accountUsername) !== sourceAccountFilter) continue;
@@ -258,7 +276,20 @@ export function buildRebuildQueueFromEvents(
     let postId: string | null = null;
     let targetUrl = '';
 
-    if (ev.eventType === 'follow' || ev.eventType === 'unfollow') {
+    if (platform !== 'x') {
+      const follow = ev.eventType === 'follow' || ev.eventType === 'unfollow';
+      const bookmark = ev.eventType === 'bookmark' || ev.eventType === 'unbookmark';
+      const like = ev.eventType === 'like' || ev.eventType === 'unlike';
+      if (!((follow && scope.includeFollows) || (bookmark && scope.includeBookmarks) || (like && scope.includeLikes))) continue;
+      const url = follow ? ev.targetUrl : ev.postUrl;
+      if (!url || !isRestorationTarget(platform, follow, url)) continue;
+      actionType = follow ? 'follow' : bookmark ? 'bookmark' : 'like';
+      positive = ev.eventType === actionType;
+      targetUrl = url;
+      targetHandle = follow ? normalizeHandle(ev.targetUsername) || null : null;
+      postId = platform === 'discord' ? url.split('/').pop() ?? null : follow ? null : ev.postId;
+      targetKey = `${actionType}:${postId || url}`;
+    } else if (ev.eventType === 'follow' || ev.eventType === 'unfollow') {
       if (!scope.includeFollows) continue;
       const handle = normalizeHandle(ev.targetUsername) || normalizeHandle(ev.targetUrl?.split('/').pop());
       if (!handle) continue;

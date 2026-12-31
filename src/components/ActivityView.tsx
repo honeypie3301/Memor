@@ -1,3 +1,4 @@
+import { DiscordMessageActions } from './DiscordMessageActions';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
@@ -96,7 +97,15 @@ function formatDate(iso: string | null, compact = false): string {
   return (compact ? COMPACT_DATE_FMT : FULL_DATE_FMT).format(d);
 }
 
-function formatEventTypeLabel(ev: ActivityEvent, reactionType?: string | null): string {
+function formatEventTypeLabel(ev: ActivityEvent, meta: ReturnType<typeof parseRawMeta>): string {
+  const { reactionType, discordAction } = meta;
+  if (ev.platform === 'discord' && discordAction) {
+    const labels: Record<string, string> = {
+      message: 'message', edit: 'message edited', delete: 'message deleted',
+      friend: 'friend added', unfriend: 'friend removed', reaction: 'reacted', unreaction: 'reaction removed',
+    };
+    if (Object.hasOwn(labels, discordAction)) return labels[discordAction];
+  }
   if (ev.platform === 'youtube') {
     if (ev.eventType === 'follow') return 'subscribed';
     if (ev.eventType === 'unfollow') return 'unsubscribed';
@@ -119,7 +128,7 @@ function getActorText(ev: ActivityEvent): string {
 interface PreparedActivity {
   ev: ActivityEvent;
   externalUrl: string | null;
-  meta: { hasMedia: boolean; quotedPostUrl: string | null; reactionType: string | null };
+  meta: ReturnType<typeof parseRawMeta>;
   actorText: string;
   bodyText: string;
   platformLabel: string;
@@ -560,8 +569,8 @@ export function ActivityView({
           meta,
           actorText: getActorText(ev),
           bodyText: getActivityDisplayText(ev),
-          platformLabel: getPlatformLabel(ev.platform),
-          eventLabel: formatEventTypeLabel(ev, meta.reactionType),
+          platformLabel: [getPlatformLabel(ev.platform), meta.discordLocation].filter(Boolean).join(' · '),
+          eventLabel: formatEventTypeLabel(ev, meta),
           compactEffectiveDate: formatDate(ev.activityAt ?? ev.capturedAt, true),
           fullEffectiveDate: formatDate(ev.activityAt ?? ev.capturedAt, false),
           compactCapturedDate: formatDate(ev.capturedAt, true),
@@ -679,7 +688,7 @@ export function ActivityView({
               className="h-8 px-2.5 border border-neutral-800 bg-black text-xs text-neutral-200 hover:border-neutral-500 hover:text-white inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
-              <span>Delete ({selectedIds.length})</span>
+              <span>Delete locally ({selectedIds.length})</span>
             </button>
           )}
           <button
@@ -723,6 +732,8 @@ export function ActivityView({
           </button>
         </div>
       </div>
+
+      <DiscordMessageActions events={pageData.items.filter((event) => selectedIdSet.has(event.id))} />
 
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-6 gap-2">
         <div className="relative xl:col-span-2">

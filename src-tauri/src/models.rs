@@ -285,6 +285,10 @@ pub struct DeduplicateResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RebuildScope {
+    #[serde(default = "default_platform")]
+    pub platform: String,
+    #[serde(default)]
+    pub foreground: bool,
     pub include_follows: bool,
     pub include_bookmarks: bool,
     pub include_likes: bool,
@@ -296,6 +300,8 @@ pub struct RebuildScope {
 impl Default for RebuildScope {
     fn default() -> Self {
         Self {
+            platform: default_platform(),
+            foreground: false,
             include_follows: true,
             include_bookmarks: true,
             include_likes: true,
@@ -411,6 +417,8 @@ pub struct RebuildPreview {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RebuildAccountState {
+    #[serde(default = "default_platform")]
+    pub platform: String,
     pub handle: Option<String>,
     pub checked_at: Option<String>,
     pub extension_version: Option<String>,

@@ -1,5 +1,5 @@
-export const REQUIRED_EXTENSION_VERSION = '1.0.7';
-export const DESKTOP_BUILD_ID = '2026-12-31-facebook';
+export const REQUIRED_EXTENSION_VERSION = '1.0.8';
+export const DESKTOP_BUILD_ID = '2026-12-31-discord';
 export const DESKTOP_REMINDER_STORAGE_KEY = 'memor_desktop_rebuild_ack_v1';
 
 export function isVersionOlder(

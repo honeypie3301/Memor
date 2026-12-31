@@ -1,3 +1,4 @@
+import { parseDiscordArchiveZipBytes } from './discordArchiveParser';
 import { zipSync, strToU8 } from 'fflate';
 import {
   applyXCaptionUpdatesInMemory,
@@ -529,6 +530,14 @@ export async function webImportFiles(
   for (const file of files) {
     if (file.name.toLowerCase().endsWith('.zip')) {
       try {
+        const discord = parseDiscordArchiveZipBytes(file.bytes, startedAt);
+        if (discord.detectedFiles.length || discord.errors.length) {
+          collected = collected.concat(discord.events);
+          skippedCount += discord.skippedCount;
+          errorCount += discord.errorCount;
+          notes.push(...discord.detectedFiles.map((name) => `Parsed ${name} (Discord)`), ...discord.errors);
+          continue;
+        }
         const xRes = parseXArchiveZipBytes(file.bytes, startedAt);
         const fbRes = parseFacebookArchiveZipBytes(file.bytes, startedAt);
         collected = collected.concat(xRes.events, fbRes.events);
@@ -538,7 +547,7 @@ export async function webImportFiles(
         if (allDetected.length > 0) {
           notes.push(`Files: ${allDetected.join(', ')}`);
         } else {
-          notes.push('No supported X or Facebook archive files found in ZIP');
+          notes.push('No supported X, Facebook, or Discord archive files found in ZIP');
         }
         const allErrors = [...xRes.errors, ...fbRes.errors];
         if (allErrors.length > 0) {

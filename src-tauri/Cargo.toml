@@ -20,6 +20,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["custom-protocol", "tray-icon", "image-png", "image-ico"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+csv = "1"
 rusqlite = { version = "0.32", features = ["bundled-full"] }
 tiny_http = "0.12"
 zip = { version = "2", default-features = false, features = ["deflate"] }
@@ -49,3 +50,12 @@ codegen-units = 16
 
 [profile.release.build-override]
 opt-level = 0
+
+# Keep dependencies optimized and spend less time optimizing Memor's own executable.
+[profile.release.package.memor]
+opt-level = 1
+
+# Tauri compresses frontend assets during code generation. Keep that encoder optimized
+# even when it is compiled as a build dependency.
+[profile.release.package.brotli]
+opt-level = 3

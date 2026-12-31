@@ -368,3 +368,36 @@ test('enforces rolling 15m cap when guardrails are ON and wakes immediately when
   assert.ok(server.checkpoints.some((c) => c.runStatus === 'cooling_down'));
   assert.equal(cooldownWaitCalls, 1);
 });
+test('foreground Restoration routes a Discord friend target through the Discord Friends tab', async () => {
+  const server = createFakeServer({
+    id: 'discord_run', status: 'running', destinationHandle: 'new_discord',
+    ignoreRateLimitGuardrails: false, scope: { platform: 'discord', foreground: true },
+  }, [{
+    id: 'discord_friend', actionType: 'follow', targetUrl: 'https://discord.com/users/456789',
+    targetHandle: 'friend_name', postId: '456789', status: 'pending', attemptCount: 0,
+  }]);
+  let created;
+  const restore = createRebuildCoordinator({
+    getStorage: async (defaults) => defaults,
+    setStorage: async () => {},
+    fetchNext: server.fetchNext,
+    postCheckpoint: server.postCheckpoint,
+    postAccount: server.postAccount,
+    tabsApi: {
+      create: async (options) => { created = options; return { id: 1 }; },
+      get: async () => ({ id: 1, url: 'https://discord.com/channels/@me' }),
+      update: async () => assert.fail('Do not navigate away from the open Discord Friends tab'),
+    },
+    waitForTabComplete: async () => {},
+    waitFn: async () => {},
+    sendTabMessage: async (_, msg) => {
+      assert.equal(msg.platform, 'discord');
+      assert.equal(msg.postId, '456789');
+      assert.equal(msg.verifyOnly, true);
+      return { accountHandle: 'new_discord', outcome: 'already_applied' };
+    },
+  });
+  assert.equal((await restore.runRebuildCycle()).status, 'completed');
+  assert.deepEqual(created, { url: 'https://discord.com/channels/@me', active: true });
+  assert.equal(server.items[0].status, 'already_applied');
+});

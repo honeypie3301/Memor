@@ -18,6 +18,7 @@ INCLUDE_FILES = [
     "index.html",
     "tsconfig.json",
     "vite.config.ts",
+    "scripts/frontend_cache.mjs",
     "metadata.json",
     "public/favicon.svg",
 ]
@@ -107,6 +108,12 @@ def build_bat_content() -> str:
         b64 = base64.b64encode(raw).decode("ascii")
         payload_lines.append(f"{rel}|{sha}|{b64}")
 
+    frontend_inputs = [
+        f"{rel}|{sha}"
+        for rel, _, sha in entries
+        if not rel.startswith(("src-tauri/", "extension/"))
+    ]
+    frontend_fingerprint = hashlib.sha256("\n".join(frontend_inputs).encode("utf-8")).hexdigest()
     payload_block = "\n".join(payload_lines)
     ps_cmd = build_extractor_ps_command()
 
@@ -118,6 +125,7 @@ set "BUILD_DIR=%TEMP%\\memor_tauri_build"
 set "DOWNLOADS_DIR=%USERPROFILE%\\Downloads"
 set "MEMOR_BAT_PATH=%~f0"
 set "MEMOR_BUILD_DIR=%BUILD_DIR%"
+set "MEMOR_FRONTEND_FINGERPRINT={frontend_fingerprint}"
 
 echo ================================================================
 echo Memor - Portable Tauri v2 Windows Builder
@@ -196,19 +204,30 @@ if defined NUMBER_OF_PROCESSORS set "CARGO_BUILD_JOBS=%NUMBER_OF_PROCESSORS%"
 if not exist "node_modules\\vite\\bin\\vite.js" goto :do_npm_install
 if not exist "node_modules\\.memor_pkg.json" goto :do_npm_install
 fc /b "package.json" "node_modules\\.memor_pkg.json" >nul 2>nul
-if not errorlevel 1 goto :vite_build
+if not errorlevel 1 goto :check_vite_cache
 
 :do_npm_install
 echo [5/6] Installing npm dependencies...
+node scripts/frontend_cache.mjs invalidate
 call npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund --prefer-offline
 if errorlevel 1 goto :fail_npm
 copy /Y "package.json" "node_modules\\.memor_pkg.json" >nul 2>nul
+goto :vite_build
+
+:check_vite_cache
+node scripts/frontend_cache.mjs check
+if errorlevel 1 goto :vite_build
+echo [5/6] Reusing unchanged React frontend...
+goto :cargo_build
 
 :vite_build
 echo [5/6] Building React frontend...
+node scripts/frontend_cache.mjs invalidate
 call npm run build
 if errorlevel 1 goto :fail_vite
+node scripts/frontend_cache.mjs save
 
+:cargo_build
 echo [6/6] Building Memor.exe with Cargo...
 pushd "src-tauri"
 if errorlevel 1 goto :fail_cargo

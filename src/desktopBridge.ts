@@ -1,3 +1,4 @@
+import type { DiscordManageJob } from './types/activity';
 import {
   webApplyXCaptionUpdates,
   webBuildRebuildPreview,
@@ -273,11 +274,29 @@ export const desktopBridge = {
     return webRetryFailedRebuildItems(runId);
   },
 
-  async requestXAccountCheck(): Promise<RebuildState> {
+  async requestXAccountCheck(platform = 'x'): Promise<RebuildState> {
     if (isTauriRuntime()) {
-      return tauriInvoke<RebuildState>('request_x_account_check');
+      return tauriInvoke<RebuildState>('request_x_account_check', { platform });
     }
     return webRequestXAccountCheck();
+  },
+
+  async startDiscordManagement(request: {
+    action: 'edit' | 'delete';
+    ids: string[];
+    find: string | null;
+    replacement: string | null;
+    delayMs: number;
+  }): Promise<DiscordManageJob> {
+    return tauriInvoke('start_discord_management', { request });
+  },
+
+  async getDiscordManagement(): Promise<DiscordManageJob | null> {
+    return tauriInvoke('get_discord_management');
+  },
+
+  async stopDiscordManagement(): Promise<void> {
+    return tauriInvoke('stop_discord_management');
   },
 
   async pickAndImportArchive(): Promise<ImportRun | null> {

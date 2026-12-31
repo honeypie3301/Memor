@@ -530,6 +530,21 @@ export function ExtensionView({
         )}
       </section>
 
+      <section className="border border-neutral-800 bg-black p-4 space-y-2">
+        <h3 className="text-xs font-medium text-neutral-200">Discord</h3>
+        <p className="text-xs text-neutral-400">
+          Open a Discord channel, DM, or Friends list and choose Scan Open Page in Memor Sight to capture loaded activity from that view.
+          Use Search my history to find older messages from your signed-in account, or import your Discord Data Package.
+        </p>
+        <button
+          type="button"
+          onClick={() => void openExternalUrl('https://discord.com/channels/@me')}
+          className="h-8 px-3 border border-neutral-800 text-xs text-neutral-200 hover:border-white cursor-pointer"
+        >
+          Open Discord
+        </button>
+      </section>
+
       <section className="border border-neutral-800 bg-black p-4 space-y-3">
         <div>
           <h3 className="text-xs font-medium text-neutral-200">Phone Catch-Up Scanner (X &amp; Facebook)</h3>

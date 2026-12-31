@@ -1,4 +1,4 @@
-export type PlatformId = 'x' | 'bsky' | 'youtube' | 'facebook' | (string & {});
+export type PlatformId = 'x' | 'bsky' | 'youtube' | 'facebook' | 'discord' | (string & {});
 
 export type ActivityEventType =
   | 'like'
@@ -242,6 +242,8 @@ export type RebuildItemStatus =
   | 'skipped';
 
 export interface RebuildScope {
+  platform?: PlatformId;
+  foreground?: boolean;
   includeFollows: boolean;
   includeBookmarks: boolean;
   includeLikes: boolean;
@@ -331,6 +333,7 @@ export interface RebuildPreview {
 }
 
 export interface RebuildAccountState {
+  platform?: PlatformId;
   handle: string | null;
   checkedAt: string | null;
   extensionVersion: string | null;
@@ -346,4 +349,11 @@ export interface RebuildState {
   account: RebuildAccountState;
   rebuildRequested: boolean;
   accountCheckRequested: boolean;
+}
+
+export interface DiscordManageJob {
+  id: string;
+  state: 'queued' | 'running' | 'paused' | 'completed';
+  detail: string;
+  nextIndex: number;
 }

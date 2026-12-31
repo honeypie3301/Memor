@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Memor Sight",
-  "version": "1.0.7",
-  "description": "Local-first extension that observes verified social activity across X, Bluesky, YouTube, and Facebook and syncs to Memor.",
+  "version": "1.0.15",
+  "description": "Local-first extension that captures activity across X, Bluesky, YouTube, Facebook, and Discord and syncs to Memor.",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -13,6 +13,7 @@
     "storage",
     "alarms",
     "scripting",
+    "debugger",
     "unlimitedStorage"
   ],
   "host_permissions": [
@@ -22,7 +23,8 @@
     "https://bsky.app/*",
     "https://www.youtube.com/*",
     "https://www.facebook.com/*",
-    "https://web.facebook.com/*"
+    "https://web.facebook.com/*",
+    "https://discord.com/*"
   ],
   "background": {
     "service_worker": "background/serviceWorker.js",
@@ -42,6 +44,27 @@
         "content/xObserver.js"
       ],
       "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://discord.com/*"
+      ],
+      "js": [
+        "content/discordMain.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://discord.com/*"
+      ],
+      "js": [
+        "content/discordObserver.js",
+        "content/discordManagement.js",
+        "content/discordHistory.js"
+      ],
+      "run_at": "document_start"
     }
   ],
   "action": {

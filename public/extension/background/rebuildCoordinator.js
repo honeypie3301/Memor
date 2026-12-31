@@ -14,6 +14,13 @@ import {
 } from '../content/rebuildLogic.js';
 
 export const REBUILD_HOME_URL = 'https://x.com/home';
+const PLATFORM_TABS = {
+  x: { home: REBUILD_HOME_URL, patterns: ['https://x.com/*', 'https://twitter.com/*'] },
+  bsky: { home: 'https://bsky.app/', patterns: ['https://bsky.app/*'] },
+  youtube: { home: 'https://www.youtube.com/', patterns: ['https://www.youtube.com/*'] },
+  facebook: { home: 'https://www.facebook.com/', patterns: ['https://*.facebook.com/*'] },
+  discord: { home: 'https://discord.com/channels/@me', patterns: ['https://discord.com/*'] },
+};
 const COOLDOWN_POLL_STEP_MS = 2000;
 
 export function createRebuildCoordinator({
@@ -26,12 +33,13 @@ export function createRebuildCoordinator({
   waitFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   nowFn = () => Date.now(),
   rng = Math.random,
-  getExtensionVersion = () => '1.0.7',
+  getExtensionVersion = () => '1.0.8',
   waitForTabComplete,
   sendTabMessage,
   ensureObserverInjected = async () => {},
 }) {
   let inFlight = false;
+  let checkingAccount = false;
 
   async function loadCheckpoint() {
     const data = await getStorage({ rebuildCheckpoint: null }).catch(() => ({ rebuildCheckpoint: null }));
@@ -62,20 +70,21 @@ export function createRebuildCoordinator({
     return { paused: true, reason, detail: fullDetail };
   }
 
-  async function ensureDedicatedTab(existingTabId, initialUrl = REBUILD_HOME_URL) {
+  async function ensureDedicatedTab(existingTabId, initialUrl = REBUILD_HOME_URL, foreground = false) {
     if (typeof existingTabId === 'number') {
       try {
         const existing = await tabsApi.get(existingTabId);
         if (existing && typeof existing.id === 'number') {
+          if (foreground) await tabsApi.update(existing.id, { active: true });
           return { tabId: existing.id, created: false };
         }
       } catch {
         // Tab no longer exists
       }
     }
-    const created = await tabsApi.create({ url: initialUrl, active: false });
+    const created = await tabsApi.create({ url: initialUrl, active: foreground });
     if (typeof created?.id !== 'number') {
-      throw new Error('Could not create dedicated background X tab.');
+      throw new Error('Could not create the Restoration tab.');
     }
     await waitForTabComplete(created.id, 12_000);
     await waitFn(700);
@@ -104,62 +113,37 @@ export function createRebuildCoordinator({
     return { handled: true };
   }
 
-  async function readSignedInAccountFromTab(tabId) {
+  async function readSignedInAccountFromTab(tabId, platform) {
     await ensureObserverInjected(tabId);
-    const resp = await sendTabMessage(tabId, { type: 'XAL_REBUILD_READ_ACCOUNT' });
+    const resp = await sendTabMessage(tabId, { type: 'XAL_REBUILD_READ_ACCOUNT', platform });
     return resp || { handle: null, safetyIssue: null };
   }
 
-  async function checkAccountAndReport() {
-    let tabId = null;
+  async function checkAccountAndReport(requestedPlatform) {
+    if (checkingAccount) return { ok: false };
+    checkingAccount = true;
+    let platform = requestedPlatform || 'x';
     try {
-      const cp = await loadCheckpoint();
-      if (typeof cp?.dedicatedTabId === 'number') {
-        try {
-          const existing = await tabsApi.get(cp.dedicatedTabId);
-          if (typeof existing?.id === 'number') tabId = existing.id;
-        } catch {
-          tabId = null;
-        }
-      }
-      if (tabId === null && tabsApi.query) {
-        const openTabs = await tabsApi.query({ url: ['https://x.com/*', 'https://twitter.com/*'] }).catch(() => []);
-        if (openTabs?.[0]?.id !== undefined) {
-          tabId = openTabs[0].id;
-        }
-      }
-      if (tabId === null) {
-        const created = await ensureDedicatedTab(null, REBUILD_HOME_URL);
-        tabId = created.tabId;
-        await saveCheckpoint({
-          ...(cp || {}),
-          dedicatedTabId: tabId,
-          activePhase: cp?.activePhase || 'idle',
-        });
-      }
-      const res = await readSignedInAccountFromTab(tabId);
-      if (res?.safetyIssue) {
-        await postAccount({
-          handle: res.handle || null,
-          error: formatSafetyPauseLabel(res.safetyIssue),
-          extensionVersion: getExtensionVersion(),
-        });
-        return { ok: false, error: res.safetyIssue };
-      }
+      if (!requestedPlatform) platform = (await fetchNext())?.accountCheckPlatform || 'x';
+      const config = PLATFORM_TABS[platform];
+      if (!config) throw new Error('Unsupported Restoration platform.');
+      const open = await tabsApi.query?.({ url: config.patterns }).catch(() => []);
+      const tabId = open?.[0]?.id ?? (await ensureDedicatedTab(null, config.home)).tabId;
+      const res = await readSignedInAccountFromTab(tabId, platform);
       await postAccount({
+        platform,
         handle: res?.handle || null,
-        error: res?.handle ? null : 'No signed-in X account detected. Sign in to X in this browser and check again.',
+        error: res?.safetyIssue ? formatSafetyPauseLabel(res.safetyIssue) :
+          res?.handle ? null : 'No signed-in account detected. Open the account menu on the platform and check again.',
         extensionVersion: getExtensionVersion(),
       });
-      return { ok: Boolean(res?.handle), handle: res?.handle || null };
+      return { ok: Boolean(res?.handle && !res.safetyIssue), handle: res?.handle || null };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to detect signed-in X account.';
-      await postAccount({
-        handle: null,
-        error: msg,
-        extensionVersion: getExtensionVersion(),
-      }).catch(() => {});
-      return { ok: false, error: msg };
+      const error = err instanceof Error ? err.message : 'Unable to detect the signed-in account.';
+      await postAccount({ platform, handle: null, error, extensionVersion: getExtensionVersion() }).catch(() => {});
+      return { ok: false, error };
+    } finally {
+      checkingAccount = false;
     }
   }
 
@@ -197,7 +181,7 @@ export function createRebuildCoordinator({
       while (true) {
         const nextResp = await fetchNext();
         if (nextResp?.accountCheckRequested) {
-          await checkAccountAndReport();
+          await checkAccountAndReport(nextResp.accountCheckPlatform || 'x');
         }
         const run = nextResp?.run;
         const item = nextResp?.item;
@@ -219,6 +203,20 @@ export function createRebuildCoordinator({
         }
 
         const destHandle = normalizeHandle(run.destinationHandle);
+        const platform = run.scope?.platform || 'x';
+        const foreground = Boolean(run.scope?.foreground);
+        const targetUrl = platform === 'discord' ? PLATFORM_TABS.discord.home : item.targetUrl;
+        const targetHost = new URL(targetUrl).hostname;
+        const expectedHosts = {
+          x: ['x.com', 'twitter.com'],
+          bsky: ['bsky.app'],
+          youtube: ['www.youtube.com', 'youtube.com'],
+          facebook: ['www.facebook.com', 'facebook.com', 'web.facebook.com'],
+          discord: ['discord.com'],
+        };
+        if (!expectedHosts[platform]?.includes(targetHost) || !targetUrl.startsWith('https://')) {
+          return await pauseWithReason(run.id, 'invalid_target', 'The target does not belong to the selected platform.', item.id, 'unavailable');
+        }
         const ignoreGuardrails = Boolean(run.ignoreRateLimitGuardrails);
         const preset = run.pacingPreset || 'standard';
 
@@ -236,7 +234,7 @@ export function createRebuildCoordinator({
         }
 
         if (tabId === null) {
-          const ensured = await ensureDedicatedTab(cp?.dedicatedTabId, item.targetUrl);
+          const ensured = await ensureDedicatedTab(cp?.dedicatedTabId, targetUrl, foreground);
           tabId = ensured.tabId;
           cp = {
             runId: run.id,
@@ -290,7 +288,8 @@ export function createRebuildCoordinator({
         await saveCheckpoint(cp);
 
         try {
-          await navigateTab(tabId, item.targetUrl);
+          const tab = await tabsApi.get(tabId);
+          if (platform !== 'discord' || tab?.url !== targetUrl) await navigateTab(tabId, targetUrl);
         } catch (navErr) {
           // If the tab vanished during navigation, pause safely
           try {
@@ -328,6 +327,8 @@ export function createRebuildCoordinator({
         const isInterruptedRecovery = item.status === 'attempting';
         const readResp = await sendTabMessage(tabId, {
           type: 'XAL_REBUILD_INSPECT_AND_APPLY',
+          platform,
+          targetUrl: item.targetUrl,
           actionType: item.actionType,
           postId: item.postId || null,
           targetHandle: item.targetHandle || null,
@@ -341,7 +342,7 @@ export function createRebuildCoordinator({
             return await pauseWithReason(
               run.id,
               'max_retries',
-              'Content script did not respond on dedicated X tab.',
+              'Content script did not respond on the Restoration tab.',
               item.id,
               'failed'
             );
@@ -377,7 +378,7 @@ export function createRebuildCoordinator({
           return await pauseWithReason(
             run.id,
             'logged_out',
-            'Please sign in to X before resuming.',
+            'Sign in to the selected platform before resuming.',
             item.id,
             isInterruptedRecovery ? 'attempting' : 'pending'
           );
@@ -449,6 +450,8 @@ export function createRebuildCoordinator({
 
         const applyResp = await sendTabMessage(tabId, {
           type: 'XAL_REBUILD_INSPECT_AND_APPLY',
+          platform,
+          targetUrl: item.targetUrl,
           actionType: item.actionType,
           postId: item.postId || null,
           targetHandle: item.targetHandle || null,
@@ -460,7 +463,7 @@ export function createRebuildCoordinator({
           return await pauseWithReason(
             run.id,
             'max_retries',
-            'Lost connection to X tab after clicking — resume will inspect live state before retrying.',
+            'Lost connection to the Restoration tab after clicking — resume will inspect live state before retrying.',
             item.id,
             'attempting'
           );

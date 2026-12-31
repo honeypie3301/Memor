@@ -62,6 +62,7 @@ struct CaptionStatusPayload {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RebuildAccountPayload {
+    platform: Option<String>,
     handle: Option<String>,
     extension_version: Option<String>,
     error: Option<String>,
@@ -98,10 +99,12 @@ pub struct BridgeState {
     config_path: PathBuf,
     extension_dir: PathBuf,
     pub config: Mutex<BridgeConfig>,
+    pub discord_management: Mutex<Option<crate::discord::ManageJob>>,
     pub listening: Arc<AtomicBool>,
     pub backfill_requested: Arc<AtomicBool>,
     pub backfill_status: Mutex<CaptionBackfillStatus>,
     pub rebuild_requested: Arc<AtomicBool>,
+    pub account_check_platform: Mutex<String>,
     pub account_check_requested: Arc<AtomicBool>,
     pub detected_account: Mutex<RebuildAccountState>,
     pub last_bind_error: Mutex<Option<String>>,
@@ -143,11 +146,13 @@ impl BridgeState {
             config_path,
             extension_dir,
             config: Mutex::new(cfg),
+            discord_management: Mutex::new(None),
             listening: Arc::new(AtomicBool::new(false)),
             backfill_requested: Arc::new(AtomicBool::new(false)),
             backfill_status: Mutex::new(CaptionBackfillStatus::default()),
             rebuild_requested: Arc::new(AtomicBool::new(false)),
             account_check_requested: Arc::new(AtomicBool::new(false)),
+            account_check_platform: Mutex::new("x".into()),
             detected_account: Mutex::new(RebuildAccountState::default()),
             last_bind_error: Mutex::new(None),
             runtime: Mutex::new(None),
@@ -161,9 +166,10 @@ impl BridgeState {
             .unwrap_or_default()
     }
 
-    pub fn set_detected_account(&self, handle: Option<String>, version: Option<String>, error: Option<String>) {
+    pub fn set_detected_account(&self, platform: Option<String>, handle: Option<String>, version: Option<String>, error: Option<String>) {
         let now = chrono::Utc::now().to_rfc3339();
         if let Ok(mut acc) = self.detected_account.lock() {
+            acc.platform = platform.unwrap_or_else(|| "x".into());
             acc.handle = handle
                 .map(|h| h.trim().trim_start_matches('@').to_ascii_lowercase())
                 .filter(|s| !s.is_empty());
@@ -706,6 +712,24 @@ fn run_bridge_loop(
                 .to_string();
                 json_response(200, &out)
             }
+            (Method::Get, "/api/v1/discord/manage") => {
+                let mut job = bridge.discord_management.lock().unwrap_or_else(|err| err.into_inner());
+                let worker = parse_query_string(query, "worker").unwrap_or_default();
+                let claimed = if worker.len() == 36 && worker.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+                    job.as_mut().and_then(|job| job.claim(&worker))
+                } else {
+                    None
+                };
+                json_response(200, &serde_json::to_string(&claimed).unwrap_or_else(|_| "null".into()))
+            }
+            (Method::Post, "/api/v1/discord/manage") => {
+                let mut body = String::new();
+                let _ = request.as_reader().take(16 * 1024).read_to_string(&mut body);
+                let mut job = bridge.discord_management.lock().unwrap_or_else(|err| err.into_inner());
+                let updated = serde_json::from_str::<crate::discord::ManageProgress>(&body).ok()
+                    .is_some_and(|progress| job.as_mut().is_some_and(|job| job.update(progress)));
+                if updated { json_response(200, "{}") } else { json_response(409, "{}") }
+            }
             (Method::Get, "/api/v1/rebuild/next") => {
                 let ext_ver = parse_query_string(query, "v");
                 bridge.record_extension_heartbeat(ext_ver.as_deref());
@@ -717,10 +741,11 @@ fn run_bridge_loop(
                             .as_ref()
                             .is_some_and(|r| r.status == "running" || r.status == "cooling_down");
                         bridge.rebuild_requested.store(still_active, Ordering::SeqCst);
-                        json_response(
-                            200,
-                            &serde_json::to_string(&resp_body).unwrap_or_default(),
-                        )
+                        let mut response = serde_json::to_value(&resp_body).unwrap_or_default();
+                        if let Ok(platform) = bridge.account_check_platform.lock() {
+                            response["accountCheckPlatform"] = serde_json::json!(*platform);
+                        }
+                        json_response(200, &response.to_string())
                     }
                     Err(e) => json_response(500, &serde_json::json!({ "error": e }).to_string()),
                 }
@@ -732,6 +757,7 @@ fn run_bridge_loop(
                     Ok(payload) => {
                         bridge.record_extension_heartbeat(payload.extension_version.as_deref());
                         bridge.set_detected_account(
+                            payload.platform,
                             payload.handle,
                             payload.extension_version,
                             payload.error,

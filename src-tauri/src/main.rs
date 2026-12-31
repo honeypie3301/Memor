@@ -3,6 +3,7 @@
 mod bridge;
 mod browsers;
 mod db;
+mod discord;
 mod models;
 
 use bridge::BridgeState;
@@ -150,6 +151,32 @@ fn hydrate_rebuild_state(state: &AppState, mut st: RebuildState) -> RebuildState
 }
 
 #[tauri::command]
+fn start_discord_management(state: State<'_, AppState>, request: discord::ManageRequest) -> Result<discord::ManageJob, String> {
+    let mut slot = state.bridge.discord_management.lock().map_err(|_| "Discord management lock poisoned.")?;
+    if slot.as_ref().is_some_and(|job| matches!(job.state.as_str(), "queued" | "running")) {
+        return Err("A Discord management job is already in progress.".into());
+    }
+    let job = discord::start_management(&state.db, request)?;
+    *slot = Some(job.clone());
+    Ok(job)
+}
+
+#[tauri::command]
+fn get_discord_management(state: State<'_, AppState>) -> Result<Option<discord::ManageJob>, String> {
+    state.bridge.discord_management.lock().map(|slot| slot.clone()).map_err(|_| "Discord management lock poisoned.".into())
+}
+
+#[tauri::command]
+fn stop_discord_management(state: State<'_, AppState>) -> Result<(), String> {
+    let mut slot = state.bridge.discord_management.lock().map_err(|_| "Discord management lock poisoned.")?;
+    if let Some(job) = slot.as_mut().filter(|job| matches!(job.state.as_str(), "queued" | "running")) {
+        job.state = "paused".into();
+        job.detail = "Stopped by you. Any already confirmed changes are kept.".into();
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn build_rebuild_preview(
     state: State<'_, AppState>,
     scope: RebuildScope,
@@ -251,7 +278,12 @@ fn retry_failed_rebuild_items(
 }
 
 #[tauri::command]
-fn request_x_account_check(state: State<'_, AppState>) -> Result<RebuildState, String> {
+fn request_x_account_check(state: State<'_, AppState>, platform: Option<String>) -> Result<RebuildState, String> {
+    let platform = platform.unwrap_or_else(|| "x".into());
+    if !matches!(platform.as_str(), "x" | "bsky" | "youtube" | "facebook" | "discord") {
+        return Err("Unsupported Restoration platform.".into());
+    }
+    *state.bridge.account_check_platform.lock().map_err(|_| "Account check lock poisoned.")? = platform;
     state
         .bridge
         .account_check_requested
@@ -266,7 +298,7 @@ fn pick_and_import_archive(
     state: State<'_, AppState>,
 ) -> Result<Option<ImportRun>, String> {
     let picked = rfd::FileDialog::new()
-        .add_filter("X Archive ZIP", &["zip"])
+        .add_filter("Activity Archive ZIP", &["zip"])
         .pick_file();
     let Some(path) = picked else {
         return Ok(None);
@@ -1100,6 +1132,9 @@ fn main() {
             request_x_caption_backfill,
             clear_x_caption_backfill_request,
             apply_x_caption_updates,
+            start_discord_management,
+            get_discord_management,
+            stop_discord_management,
             build_rebuild_preview,
             start_rebuild,
             get_rebuild_state,

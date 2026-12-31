@@ -1,3 +1,6 @@
+import { createDiscordHistoryCoordinator } from './discordHistoryCoordinator.js';
+import { createDiscordManagement } from './discordManagement.js';
+import { makeDiscordEvent } from './discordEvents.js';
 import {
   acknowledgeEvents,
   enqueueEvent,
@@ -33,7 +36,7 @@ let resyncRequested = false;
 let backfillInFlight = false;
 
 function getExtensionVersion() {
-  return chrome.runtime.getManifest?.()?.version || '1.0.7';
+  return chrome.runtime.getManifest?.()?.version || '1.0.15';
 }
 
 async function readStagedDefaults() {
@@ -119,6 +122,7 @@ async function reportQueueCountBestEffort(config, browser, pendingCount) {
 }
 
 export async function runSyncCycle() {
+  discordManagement.run().catch(() => {});
   if (syncInFlight) {
     resyncRequested = true;
     return { ok: false, reason: 'in_flight' };
@@ -195,6 +199,8 @@ async function bridgeFetch(config, path, init = {}) {
 
 async function ensureObserverInjected(tabId) {
   if (!chrome.scripting?.executeScript) return;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (tab?.url?.startsWith('https://discord.com/')) return;
   await chrome.scripting
     .executeScript({
       target: { tabId },
@@ -202,6 +208,25 @@ async function ensureObserverInjected(tabId) {
     })
     .catch(() => {});
 }
+
+const discordHistory = createDiscordHistoryCoordinator({
+  tabs: chrome.tabs,
+  storage: chrome.storage.local,
+  enqueue: enqueueEventsBatch,
+  sync: runSyncCycle,
+  browser: () => detectBrowserName(navigator.userAgent),
+  wait,
+});
+
+const discordManagement = createDiscordManagement({
+  bridge: async (path, init) => {
+    const config = await getBridgeConfig();
+    if (!config?.bridgeSecret) return null;
+    return bridgeFetch(config, path, init);
+  },
+  waitForTab: waitForTabComplete,
+  wait,
+});
 
 const rebuildCoordinator = createRebuildCoordinator({
   getStorage: (defaults) => chrome.storage.local.get(defaults),
@@ -755,8 +780,20 @@ async function handleDiagnosticsReport(diagnostics) {
   }
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== 'object') return false;
+
+  if (['XAL_DISCORD_HISTORY_START', 'XAL_DISCORD_HISTORY_STATUS', 'XAL_DISCORD_HISTORY_STOP'].includes(message.type)) {
+    if (sender.url !== chrome.runtime.getURL('popup/popup.html')) return false;
+    (async () => {
+      if (message.type === 'XAL_DISCORD_HISTORY_STATUS') return { job: await discordHistory.status() };
+      if (message.type === 'XAL_DISCORD_HISTORY_STOP') return { job: await discordHistory.stop() };
+      if (!['channel', 'server'].includes(message.scope)) return { error: 'Choose Channel / DM or Server for message history.' };
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      return discordHistory.start(tab, message.scope, Boolean(message.resume));
+    })().then(sendResponse).catch(() => sendResponse({ error: 'Could not update the Discord history scan.' }));
+    return true;
+  }
 
   if (message.type === 'XAL_RECORD_EVENT' && message.event) {
     (async () => {
@@ -773,6 +810,35 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       sendResponse({ queued: false, error: err instanceof Error ? err.message : 'Queue error' });
     });
     return true;
+  }
+
+  if (message.type === 'XAL_DISCORD_MANAGE_POLL') {
+    if (sender.frameId === 0 && sender.url?.startsWith('https://discord.com/channels/')) {
+      discordManagement.run().catch(() => {});
+    }
+    return false;
+  }
+
+  if (message.type === 'XAL_DISCORD_MANAGE_BROWSER_SAVE') {
+    if (sender.frameId !== 0 || !sender.url?.startsWith('https://discord.com/')) return false;
+    discordManagement.saveWithBrowserInput(message.jobId, message.index, sender.tab?.id, message.retrySubmit === true)
+      .then(sendResponse).catch(() => sendResponse({ error: 'The browser did not submit the Discord edit.' }));
+    return true;
+  }
+
+  if (message.type === 'XAL_DISCORD_MANAGE_AUTHORIZE') {
+    if (sender.frameId !== 0 || !sender.url?.startsWith('https://discord.com/')) return false;
+    discordManagement.authorize(message.jobId, message.index, sender.tab?.id)
+      .then((ok) => sendResponse({ ok })).catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (message.type === 'XAL_DISCORD_CAPTURE') {
+    if (sender.frameId !== 0 || !sender.url?.startsWith('https://discord.com/')) return false;
+    const event = makeDiscordEvent(message.data || {}, detectBrowserName(navigator.userAgent));
+    if (!event) return false;
+    enqueueEvent(event).then(() => runSyncCycle()).catch(() => {});
+    return false;
   }
 
   if (message.type === 'XAL_RECORD_BATCH' && Array.isArray(message.events)) {
@@ -820,6 +886,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         currentWindow: true,
       });
       const tab = tabs?.[0];
+      if (tab?.id && tab.url?.startsWith('https://discord.com/')) {
+        const result = await chrome.tabs.sendMessage(tab.id, { type: 'XAL_SCAN_DISCORD', scope: message.discordScope }).catch(() => null);
+        if (!Array.isArray(result?.records)) {
+          sendResponse({ ok: false, error: result?.error || 'The Discord scanner did not respond. Refresh Discord and try again.' });
+          return;
+        }
+        const browser = detectBrowserName(navigator.userAgent);
+        const events = result.records.map((item) => makeDiscordEvent(item, browser)).filter(Boolean);
+        await enqueueEventsBatch(events);
+        const syncResult = await runSyncCycle();
+        sendResponse({ ok: true, discord: true, found: events.length, syncResult });
+        return;
+      }
       if (!tab?.id || !isSupportedPlatformUrl(tab.url)) {
         sendResponse({
           ok: false,

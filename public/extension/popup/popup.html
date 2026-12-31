@@ -157,6 +157,24 @@
         <button id="saveBtn" class="primary" type="button">Save &amp; Pair</button>
         <button id="syncBtn" type="button">Sync Now</button>
       </div>
+      <div id="discordScope" hidden>
+        <div class="field">
+          <div class="label" id="discordScopeLabel">Discord scan scope</div>
+          <div class="row" role="group" aria-labelledby="discordScopeLabel">
+            <button type="button" data-discord-scope="channel" class="primary" aria-pressed="true">Channel / DM</button>
+            <button type="button" data-discord-scope="server" aria-pressed="false">Server</button>
+            <button type="button" data-discord-scope="friends" aria-pressed="false">Friends</button>
+          </div>
+        </div>
+      </div>
+      <div id="discordHistory" hidden>
+        <div class="row" style="margin-top: 8px;">
+          <button id="historyStart" type="button">Search my history</button>
+          <button id="historyResume" type="button" hidden>Resume</button>
+          <button id="historyStop" type="button" hidden>Pause</button>
+        </div>
+        <div id="historyStatus" class="notice mono" role="status"></div>
+      </div>
       <div class="row" style="margin-top: 8px;">
         <button id="scanBtn" type="button">Scan Open Page (Catch-Up)</button>
       </div>

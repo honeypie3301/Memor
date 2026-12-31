@@ -163,6 +163,12 @@ impl Database {
         )
         .map_err(|e| format!("Failed creating platform index: {e}"))?;
 
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_discord_relationship_target ON activities(target_url)
+             WHERE platform = 'discord' AND event_type IN ('follow', 'unfollow')",
+            [],
+        ).map_err(|e| format!("Failed creating Discord relationship index: {e}"))?;
+
         let fts_ready = init_or_repair_fts(&conn);
 
         Ok(Self {
@@ -177,6 +183,18 @@ impl Database {
             let _ = conn.execute_batch("PRAGMA shrink_memory;");
             let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
         }
+    }
+
+    pub fn discord_management_message(&self, id: &str) -> Result<ActivityEvent, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned.".to_owned())?;
+        conn.query_row(
+            "SELECT id, platform, event_type, source_origin, account_username, account_display_name,
+                    post_id, post_url, post_text, post_author_handle, post_author_name,
+                    target_username, target_display_name, target_url, activity_at, captured_at,
+                    source_browser, dedupe_key, raw_meta
+             FROM activities WHERE id = ?1 AND platform = 'discord' AND event_type = 'comment'",
+            [id], map_activity_row,
+        ).map_err(|err| format!("Discord message lookup failed: {err}"))
     }
 
     pub fn insert_events_tx(
@@ -251,11 +269,33 @@ impl Database {
                 )
                 .map_err(|e| format!("Latest follow state prepare failed: {e}"))?;
 
+            let mut discord_friend_state = tx.prepare_cached(
+                "SELECT event_type FROM activities
+                 WHERE platform = 'discord' AND event_type IN ('follow', 'unfollow') AND target_url = ?1
+                   AND CASE WHEN json_valid(raw_meta) THEN json_extract(raw_meta, '$.accountId') END = ?2
+                 ORDER BY COALESCE(activity_at, captured_at) DESC, rowid DESC LIMIT 1",
+            ).map_err(|e| format!("Discord friend state prepare failed: {e}"))?;
+
             for ev in events {
                 if !is_valid_event_type(&ev.event_type) || !is_valid_origin(&ev.source_origin) {
                     continue;
                 }
                 let normalized_platform = normalize_platform(&ev.platform);
+
+                if normalized_platform == "discord" && ev.event_type == "follow" {
+                    if let Some(meta) = ev.raw_meta.as_deref().and_then(|meta| serde_json::from_str::<JsonValue>(meta).ok()) {
+                        if meta["snapshot"].as_bool() == Some(true) {
+                            let prior = discord_friend_state.query_row(
+                                params![ev.target_url, meta["accountId"].as_str()],
+                                |row| row.get::<_, String>(0),
+                            ).ok();
+                            if prior.as_deref() == Some("follow") {
+                                duplicate_ids.push(ev.id.clone());
+                                continue;
+                            }
+                        }
+                    }
+                }
 
                 if ev.dedupe_key.starts_with("sync:") {
                     let existing_match: Option<(String, String)> = match ev.event_type.as_str() {
@@ -1227,6 +1267,10 @@ impl Database {
     ) -> Result<RebuildPreview, String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let preset = normalize_pacing_preset(pacing_preset);
+        let platform = scope.platform.as_str();
+        if !matches!(platform, "x" | "bsky" | "youtube" | "facebook" | "discord") {
+            return Err("Unsupported Restoration platform.".into());
+        }
         let source_filter = normalize_handle_rs(&scope.source_account);
 
         let mut stmt = conn
@@ -1234,7 +1278,7 @@ impl Database {
                 "SELECT id, event_type, source_origin, account_username, post_id, post_url,
                         post_author_handle, target_username, target_url, activity_at, captured_at
                  FROM activities
-                 WHERE platform = 'x'",
+                 WHERE platform = ?1",
             )
             .map_err(|e| format!("Rebuild preview query prepare failed: {e}"))?;
 
@@ -1268,7 +1312,7 @@ impl Database {
         }
 
         let rows = stmt
-            .query_map([], |row| {
+            .query_map([platform], |row| {
                 Ok(RawRow {
                     id: row.get(0)?,
                     event_type: row.get(1)?,
@@ -1315,7 +1359,31 @@ impl Database {
             }
 
             let (action_type, positive, target_key, target_handle, post_id, target_url) =
-                match row.event_type.as_str() {
+                if platform != "x" {
+                    let (action, positive, allowed) = match row.event_type.as_str() {
+                        "follow" | "unfollow" => ("follow", row.event_type == "follow", scope.include_follows),
+                        "bookmark" | "unbookmark" => ("bookmark", row.event_type == "bookmark", scope.include_bookmarks),
+                        "like" | "unlike" => ("like", row.event_type == "like", scope.include_likes),
+                        _ => continue,
+                    };
+                    if !allowed || (platform == "discord" && action != "follow") {
+                        continue;
+                    }
+                    let handle = row.target_username.as_deref().map(normalize_handle_rs).filter(|h| !h.is_empty());
+                    let raw_url = if action == "follow" { &row.target_url } else { &row.post_url };
+                    let Some(url) = raw_url.as_deref().filter(|url| valid_rebuild_url(platform, action, url)) else {
+                        continue;
+                    };
+                    let id = if platform == "discord" {
+                        url.strip_prefix("https://discord.com/users/").map(str::to_owned)
+                    } else if action == "follow" {
+                        None
+                    } else {
+                        row.post_id.clone()
+                    };
+                    let target = id.as_deref().unwrap_or(url);
+                    (action.to_owned(), positive, format!("{action}:{target}"), handle, id, url.to_owned())
+                } else { match row.event_type.as_str() {
                     "follow" | "unfollow" => {
                         if !scope.include_follows {
                             continue;
@@ -1397,7 +1465,7 @@ impl Database {
                         )
                     }
                     _ => continue,
-                };
+                }};
 
             total_matched += 1;
             let has_act = row.activity_at.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -1540,7 +1608,7 @@ impl Database {
         let preset = normalize_pacing_preset(pacing_preset);
         let preview = self.build_rebuild_preview(scope, preset, ignore_rate_limit_guardrails)?;
         if preview.items.is_empty() {
-            return Err("No X actions match the current rebuild scope.".to_string());
+            return Err("No actions match the current Restoration scope.".to_string());
         }
 
         let now = Utc::now().to_rfc3339();
@@ -2058,6 +2126,27 @@ fn action_order_rank(action: &str) -> i32 {
         "bookmark" => 1,
         "like" => 2,
         _ => 3,
+    }
+}
+
+fn valid_rebuild_url(platform: &str, action: &str, url: &str) -> bool {
+    match platform {
+        "discord" => action == "follow" && url.strip_prefix("https://discord.com/users/").is_some_and(crate::discord::snowflake),
+        "bsky" => url.strip_prefix("https://bsky.app/profile/").is_some_and(|path| {
+            let (account, post) = path.split_once("/post/").unwrap_or((path, ""));
+            !account.is_empty() && !account.contains('/') &&
+                if action == "follow" { post.is_empty() } else { !post.is_empty() && !post.contains('/') }
+        }),
+        "youtube" => url.strip_prefix("https://www.youtube.com/").is_some_and(|path| {
+            if action == "follow" {
+                path.starts_with('@') || path.starts_with("channel/")
+            } else {
+                path.starts_with("watch?v=") || path.starts_with("shorts/")
+            }
+        }),
+        "facebook" => ["https://www.facebook.com/", "https://web.facebook.com/", "https://facebook.com/"]
+            .iter().any(|prefix| url.strip_prefix(prefix).is_some_and(|path| !path.is_empty() && !path.starts_with("l.php"))),
+        _ => false,
     }
 }
 
@@ -2613,6 +2702,20 @@ pub fn import_archive_zip_file(
             }
         }
     }
+
+    let discord = crate::discord::parse_archive(&mut archive, &started_at);
+    skipped_count += discord.skipped;
+    error_count += discord.errors.len() as i64;
+    notes.extend(discord.errors);
+    if discord.files > 0 {
+        notes.push(format!("Processed {} Discord message files", discord.files));
+        for batch in discord.events.chunks(500) {
+            let (inserted, duplicates) = db.insert_events_tx(batch)?;
+            imported_count += inserted.len() as i64;
+            duplicate_count += duplicates.len() as i64;
+        }
+    }
+    let total_files = total_files + discord.files;
 
     let run = ImportRun {
         id: run_id.clone(),
@@ -4561,6 +4664,10 @@ fn build_canonical_dedupe_key(
         raw_plat
     };
     let norm_event = event_type.trim().to_ascii_lowercase();
+    if norm_platform == "discord" {
+        // Message revisions and delete markers are intentionally separate records.
+        return format!("id:{id}");
+    }
 
     if norm_event == "follow" || norm_event == "unfollow" {
         if let Some(handle) =

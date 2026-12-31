@@ -198,3 +198,18 @@ test('ETA simulator differentiates ignored guardrails, rolling window caps, and 
   assert.equal(slower.activeMs, 22_250);
   assert.equal(formatEtaDuration(90_000), '1m 30s');
 });
+test('Discord queue uses immutable friend IDs and ignores non-Discord records and unsafe URLs', () => {
+  const records: ActivityEvent[] = [
+    { ...makeEv({ id: 'f1', eventType: 'follow', targetUsername: 'old_name',
+      targetUrl: 'https://discord.com/users/100', activityAt: '2026-12-29T00:00:00Z' }), platform: 'discord' },
+    { ...makeEv({ id: 'f2', eventType: 'unfollow', targetUsername: 'new_name',
+      targetUrl: 'https://discord.com/users/100', activityAt: '2026-12-30T00:00:00Z' }), platform: 'discord' },
+    { ...makeEv({ id: 'f3', eventType: 'follow', targetUsername: 'kept', targetUrl: 'https://discord.com/users/200' }), platform: 'discord' },
+    { ...makeEv({ id: 'f4', eventType: 'follow', targetUsername: 'fake', targetUrl: 'https://discord.com.example.org/users/300' }), platform: 'discord' },
+    makeEv({ id: 'x', eventType: 'follow', targetUsername: 'x_user', targetUrl: 'https://x.com/x_user' }),
+  ];
+  const preview = buildRebuildQueueFromEvents(records, { ...DEFAULT_REBUILD_SCOPE, platform: 'discord' });
+  assert.equal(preview.items.length, 1);
+  assert.equal(preview.items[0].postId, '200');
+  assert.equal(preview.items[0].targetHandle, 'kept');
+});
