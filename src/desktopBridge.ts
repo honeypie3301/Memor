@@ -303,6 +303,10 @@ export const desktopBridge = {
     return tauriInvoke('get_discord_management');
   },
 
+  async retryFailedDiscordEdits(jobId: string): Promise<DiscordManageJob> {
+    return tauriInvoke('retry_failed_discord_edits', { jobId });
+  },
+
   async stopDiscordManagement(): Promise<void> {
     return tauriInvoke('stop_discord_management');
   },

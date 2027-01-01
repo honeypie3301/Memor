@@ -14,6 +14,13 @@ Local-first social activity archiver for Windows paired with the **Memor Sight**
 - **Extensible Multi-Platform Architecture**: Designed around platform adapters (`platform` SQLite column + automatic migration, `src/lib/platforms/registry.ts`, and `PLATFORM_OBSERVERS` inside `extension/content/xObserver.js`) so additional social networks can be plugged in alongside X.
 - **Portable Windows Builder**: Self-contained `build_memor_tauri.bat` compiles `Memor.exe` from any folder.
 
+## GitHub and Reddit
+
+- On GitHub, keep Memor Sight enabled to capture confirmed star, unstar, watch, and unwatch changes. In the popup, **Scan my GitHub stars** opens your signed-in Stars list in the current tab and follows its pages without opening individual repositories.
+- On Reddit, Memor Sight captures confirmed saves and removals, upvotes and downvotes and their removals, and newly posted comments it can verify as yours.
+- Start Catch-Up from any signed-in X or Reddit tab with **Scan my X history** or **Scan my Reddit history**. Memor Sight opens a background tab and reads X Likes, Bookmarks, and Following or Reddit Saved, Upvoted, Downvoted, and Comments. You can switch tabs while it runs. Use the same button to resume after closing the scan tab. An interrupted scan can also reopen at browser startup. Paginated history resumes from its saved page. Infinite feeds reload earlier items to reach the checkpoint without saving them twice.
+- Catch-Up adds visible activity. It cannot infer when a star, save, or vote was removed on another device.
+
 ## Discord
 
 - Open a Discord channel, DM, or Friends page, choose a scope in Memor Sight, and click **Scan Open Page**. The scan covers records Discord has already loaded in that tab. For older messages, import your Discord Data Package ZIP.

@@ -214,6 +214,22 @@ pub struct ManageRequest {
     pub delay_ms: Option<u64>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditPlan {
+    pub original: String,
+    pub replacement: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManageResult {
+    pub message_id: String,
+    pub jump_url: String,
+    pub status: String,
+    pub reason: String,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManageJob {
@@ -221,6 +237,8 @@ pub struct ManageJob {
     pub action: String,
     pub account_id: String,
     pub targets: Vec<ManageTarget>,
+    pub results: Vec<ManageResult>,
+    pub edit_plans: std::collections::HashMap<String, EditPlan>,
     pub find: Option<String>,
     pub replacement: String,
     pub delay_ms: u64,
@@ -241,6 +259,8 @@ pub struct ManageProgress {
     pub next_index: usize,
     pub state: String,
     pub detail: String,
+    pub outcome: Option<String>,
+    pub edit_plan: Option<EditPlan>,
 }
 
 pub fn start_management(
@@ -305,7 +325,14 @@ pub fn start_management(
         id: format!("{:032x}", rand::random::<u128>()),
         action: request.action,
         account_id: account_id.ok_or("Select a Discord message.")?,
+        results: targets.iter().map(|target| ManageResult {
+            message_id: target.message_id.clone(),
+            jump_url: target.jump_url.clone(),
+            status: "pending".into(),
+            reason: String::new(),
+        }).collect(),
         targets,
+        edit_plans: Default::default(),
         find: request.find,
         replacement,
         delay_ms: request.delay_ms.unwrap_or(500).clamp(500, 30000),
@@ -318,6 +345,46 @@ pub fn start_management(
 }
 
 impl ManageJob {
+    pub fn retry_failed(&self) -> Result<Self, String> {
+        if self.action != "edit" || !matches!(self.state.as_str(), "completed" | "paused") {
+            return Err("Wait for the Discord edit batch to finish or pause.".into());
+        }
+        let failed: std::collections::HashSet<&str> = self.results.iter()
+            .filter(|result| result.status == "failed")
+            .map(|result| result.message_id.as_str()).collect();
+        if failed.is_empty() {
+            return Err("No failed edits to retry.".into());
+        }
+        let mut job = self.clone();
+        job.targets.retain(|target| failed.contains(target.message_id.as_str()));
+        for result in &mut job.results {
+            if failed.contains(result.message_id.as_str()) {
+                result.status = "pending".into();
+                result.reason.clear();
+            }
+        }
+        job.id = format!("{:032x}", rand::random::<u128>());
+        job.next_index = 0;
+        job.state = "queued".into();
+        job.detail = "Waiting for Memor Sight to retry failed edits.".into();
+        job.worker = None;
+        job.heartbeat = 0;
+        Ok(job)
+    }
+
+    pub fn pause_interrupted(&mut self, reason: &str) {
+        self.state = "paused".into();
+        self.detail = reason.into();
+        if let Some(target) = self.targets.get(self.next_index) {
+            if self.edit_plans.contains_key(&target.message_id) {
+                if let Some(result) = self.results.iter_mut().find(|result| result.message_id == target.message_id) {
+                    result.status = "failed".into();
+                    result.reason = reason.into();
+                }
+            }
+        }
+    }
+
     pub fn claim(&mut self, worker: &str) -> Option<Self> {
         let now = chrono::Utc::now().timestamp();
         if self.state == "queued" {
@@ -329,9 +396,7 @@ impl ManageJob {
         }
         if self.worker.as_deref() != Some(worker) {
             if now.saturating_sub(self.heartbeat) > 90 {
-                self.state = "paused".into();
-                self.detail =
-                    "Browser disconnected. Review Discord before starting another job.".into();
+                self.pause_interrupted("Browser disconnected before confirming the current action.");
             }
             return None;
         }
@@ -350,6 +415,35 @@ impl ManageJob {
             || (progress.state == "completed" && progress.next_index != self.targets.len())
         {
             return false;
+        }
+        if let Some(target) = self.targets.get(self.next_index) {
+            if let Some(plan) = progress.edit_plan {
+                if self.action != "edit" || progress.next_index != self.next_index {
+                    return false;
+                }
+                self.edit_plans.insert(target.message_id.clone(), plan);
+            }
+            let outcome = if progress.state == "paused" {
+                Some("failed")
+            } else if progress.next_index > self.next_index {
+                Some(match progress.outcome.as_deref() {
+                    Some("confirmed") => "confirmed",
+                    Some("unchanged") => "unchanged",
+                    Some("failed") => "failed",
+                    _ => "processed",
+                })
+            } else {
+                None
+            };
+            if let Some(status) = outcome {
+                if let Some(result) = self.results.iter_mut().find(|result| result.message_id == target.message_id) {
+                    result.status = status.into();
+                    result.reason = progress.detail.chars().take(500).collect();
+                }
+                if status != "failed" {
+                    self.edit_plans.remove(&target.message_id);
+                }
+            }
         }
         self.next_index = progress.next_index;
         self.state = progress.state;

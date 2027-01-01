@@ -1,4 +1,4 @@
-export type PlatformId = 'x' | 'bsky' | 'youtube' | 'facebook' | 'discord' | (string & {});
+export type PlatformId = 'x' | 'bsky' | 'youtube' | 'facebook' | 'discord' | 'github' | 'reddit' | (string & {});
 
 export type ActivityEventType =
   | 'like'
@@ -352,6 +352,13 @@ export interface RebuildState {
 }
 
 export interface DiscordManageJob {
+  action: 'edit' | 'delete';
+  results: Array<{
+    messageId: string;
+    jumpUrl: string;
+    status: 'pending' | 'confirmed' | 'unchanged' | 'failed' | 'processed';
+    reason: string;
+  }>;
   id: string;
   state: 'queued' | 'running' | 'paused' | 'completed';
   detail: string;

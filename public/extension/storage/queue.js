@@ -1,6 +1,7 @@
 const DB_NAME = 'xal_queue_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'events';
+const HISTORY_RECEIPTS = 'historyReceipts';
 
 let dbPromise = null;
 
@@ -15,11 +16,61 @@ function openQueueDb() {
         store.createIndex('capturedAt', 'capturedAt', { unique: false });
         store.createIndex('dedupeKey', 'dedupeKey', { unique: false });
       }
+      if (!db.objectStoreNames.contains(HISTORY_RECEIPTS)) {
+        const receipts = db.createObjectStore(HISTORY_RECEIPTS, { keyPath: ['scanId', 'key'] });
+        receipts.createIndex('scanId', 'scanId');
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error || new Error('Failed to open IndexedDB queue'));
   });
   return dbPromise;
+}
+
+// A receipt is durable even after the desktop acknowledges and removes its queued event.
+export async function enqueueHistoryBatch(scanId, records) {
+  const db = await openQueueDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STORE_NAME, HISTORY_RECEIPTS], 'readwrite');
+    const receipts = tx.objectStore(HISTORY_RECEIPTS);
+    const queue = tx.objectStore(STORE_NAME);
+    let added = 0;
+    for (const [key, event] of records) {
+      const request = receipts.getKey([scanId, key]);
+      request.onsuccess = () => {
+        if (request.result !== undefined) return;
+        receipts.put({ scanId, key });
+        queue.put(event);
+        added += 1;
+      };
+    }
+    tx.oncomplete = () => resolve(added);
+    tx.onabort = () => reject(tx.error || new Error('Failed to queue the history batch.'));
+  });
+}
+
+export async function countHistoryRecords(scanId) {
+  const db = await openQueueDb();
+  return new Promise((resolve, reject) => {
+    const request = db.transaction(HISTORY_RECEIPTS).objectStore(HISTORY_RECEIPTS).index('scanId').count(scanId);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+export async function clearHistoryRecords(scanId) {
+  const db = await openQueueDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(HISTORY_RECEIPTS, 'readwrite');
+    const cursor = tx.objectStore(HISTORY_RECEIPTS).index('scanId').openCursor(scanId);
+    cursor.onsuccess = () => {
+      if (!cursor.result) return;
+      cursor.result.delete();
+      cursor.result.continue();
+    };
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error || new Error('Failed to clear scan receipts.'));
+  });
 }
 
 export async function enqueueEvent(event) {

@@ -106,6 +106,24 @@ registerSocialPlatform({
   supportedEvents: ['comment', 'like', 'unlike', 'follow', 'unfollow'],
 });
 
+registerSocialPlatform({
+  id: 'github',
+  label: 'GitHub',
+  hostPatterns: ['https://github.com/*'],
+  archiveSupport: false,
+  liveExtensionSupport: true,
+  supportedEvents: ['bookmark', 'unbookmark', 'follow', 'unfollow'],
+});
+
+registerSocialPlatform({
+  id: 'reddit',
+  label: 'Reddit',
+  hostPatterns: ['https://www.reddit.com/*', 'https://old.reddit.com/*', 'https://reddit.com/*'],
+  archiveSupport: false,
+  liveExtensionSupport: true,
+  supportedEvents: ['bookmark', 'unbookmark', 'like', 'unlike', 'dislike', 'undislike', 'comment'],
+});
+
 export function getRegisteredPlatforms(): RegisteredSocialPlatform[] {
   return Array.from(platformRegistry.values());
 }

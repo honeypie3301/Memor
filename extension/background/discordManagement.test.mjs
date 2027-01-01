@@ -115,3 +115,29 @@ test('batch continues past an unavailable message and keeps editing the next mes
   assert.equal(final.state, 'completed');
   assert.match(final.detail, /2 changes.*1 message: 20/);
 });
+test('an uncertain retry never reapplies find-and-replace to text already saved by Discord', async (t) => {
+  const target = { messageId: '42', channelId: '123', jumpUrl: 'https://discord.com/channels/@me/123/42', expectedText: 'x' };
+  const job = { id: 'retry', nextIndex: 0, action: 'edit', find: 'x', replacement: 'xx', targets: [target],
+    editPlans: { '42': { original: 'x', replacement: 'xx' } }, accountId: '7' };
+  const reports = [];
+  const previous = globalThis.chrome;
+  globalThis.chrome = {
+    storage: { local: { get: async () => ({}) } },
+    tabs: {
+      query: async () => [{ id: 1, url: target.jumpUrl }],
+      sendMessage: async (_, request) => {
+        assert.equal(request.type, 'XAL_DISCORD_MANAGE_INSPECT');
+        return { accountId: '7', text: 'xx' };
+      },
+    },
+  };
+  t.after(() => { globalThis.chrome = previous; });
+  await createDiscordManagement({
+    bridge: async (_, init) => {
+      if (init) reports.push(JSON.parse(init.body));
+      return { ok: true, json: async () => job };
+    },
+    waitForTab: async () => {}, wait: async () => {},
+  }).run();
+  assert.equal(reports.find((report) => report.nextIndex === 1).outcome, 'unchanged');
+});

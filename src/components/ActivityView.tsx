@@ -110,6 +110,20 @@ function formatEventTypeLabel(ev: ActivityEvent, meta: ReturnType<typeof parseRa
     };
     if (Object.hasOwn(labels, discordAction)) return labels[discordAction];
   }
+  if (ev.platform === 'github') {
+    if (ev.eventType === 'bookmark') return 'starred';
+    if (ev.eventType === 'unbookmark') return 'unstarred';
+    if (ev.eventType === 'follow') return 'watched';
+    if (ev.eventType === 'unfollow') return 'unwatched';
+  }
+  if (ev.platform === 'reddit') {
+    if (ev.eventType === 'like') return 'upvoted';
+    if (ev.eventType === 'unlike') return 'upvote removed';
+    if (ev.eventType === 'dislike') return 'downvoted';
+    if (ev.eventType === 'undislike') return 'downvote removed';
+    if (ev.eventType === 'bookmark') return 'saved';
+    if (ev.eventType === 'unbookmark') return 'unsaved';
+  }
   if (ev.platform === 'youtube') {
     if (ev.eventType === 'follow') return 'subscribed';
     if (ev.eventType === 'unfollow') return 'unsubscribed';

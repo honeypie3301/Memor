@@ -20,6 +20,8 @@ for (const button of scopeButtons) {
   });
 }
 const scanBtn = document.getElementById('scanBtn');
+let scanLabel = 'Scan Open Page (Catch-Up)';
+let showingAutomaticScan = false;
 const backfillBtn = document.getElementById('backfillBtn');
 const noticeBox = document.getElementById('noticeBox');
 
@@ -30,11 +32,20 @@ function formatDate(iso) {
   return d.toLocaleString();
 }
 
-async function refreshStatus() {
+async function refreshStatus(automaticOnly = false) {
   const status = await chrome.runtime.sendMessage({ type: 'XAL_GET_STATUS' });
   if (!status) return;
 
-  const version = status.extensionVersion || '1.0.15';
+  const version = status.extensionVersion || '1.0.19';
+  const scan = status.automaticHistoryScan;
+  const isAutomatic = ['x', 'reddit'].includes(scan?.community);
+  if (automaticOnly) {
+    if (isAutomatic && (scan.running || showingAutomaticScan)) {
+      noticeBox.textContent = `${scan.detail} ${scan.found} captured.`;
+    }
+    showingAutomaticScan = isAutomatic && Boolean(scan.running);
+    return;
+  }
   browserTag.textContent = `${status.browser || 'chromium'} · v${version}`;
   statusVal.textContent =
     status.lastSyncStatus === 'connected'
@@ -48,11 +59,19 @@ async function refreshStatus() {
   if (status.hasSecret && !secretInput.value) {
     secretInput.placeholder = 'Configured (enter new secret to replace)';
   }
-  if (status.lastError) {
+  if (isAutomatic && (scan.running || (scan.community === 'x' ? scanLabel.includes('my X') : scanLabel.includes('Reddit')))) {
+    showingAutomaticScan = Boolean(scan.running);
+    noticeBox.textContent = `${scan.detail} ${scan.found} captured.`;
+  } else if (status.lastError) {
     noticeBox.textContent = `${status.lastError} | ID: ${status.extensionId}`;
   } else if (status.rebuildCheckpoint?.activePhase && status.rebuildCheckpoint.activePhase !== 'idle') {
     const dest = status.rebuildCheckpoint.destinationHandle ? ` (@${status.rebuildCheckpoint.destinationHandle})` : '';
     noticeBox.textContent = `Account Rebuild: ${status.rebuildCheckpoint.activePhase}${dest} | v${version}`;
+  } else if (status.communityScan && (
+    (status.communityScan.community === 'github' && scanLabel.includes('GitHub')) ||
+    (status.communityScan.community === 'reddit' && scanLabel.includes('Reddit'))
+  )) {
+    noticeBox.textContent = `${status.communityScan.detail} ${status.communityScan.found} records checked.`;
   } else if (status.lastBackfillStatus?.message) {
     noticeBox.textContent = `${status.lastBackfillStatus.message} | v${version}`;
   } else {
@@ -92,8 +111,10 @@ scanBtn.addEventListener('click', async () => {
   try {
     const res = await chrome.runtime.sendMessage({ type: 'XAL_SCAN_ACTIVE_TAB', discordScope: scanScope });
     await refreshStatus();
-    if (res?.ok) {
-      if (res.discord) {
+    if (res?.ok && !res.automatic) {
+      if (res.community) {
+        noticeBox.textContent = `${res.detail} ${res.found} records checked${res.syncResult?.ok === false ? ' · queued locally' : ''}.`;
+      } else if (res.discord) {
         noticeBox.textContent = res.found
           ? `Checked ${res.found} loaded Discord records.`
           : 'No authored messages or friends found in this Discord view.';
@@ -112,7 +133,7 @@ scanBtn.addEventListener('click', async () => {
     }
   } finally {
     scanBtn.disabled = false;
-    scanBtn.textContent = 'Scan Open Page (Catch-Up)';
+    scanBtn.textContent = scanLabel;
   }
 });
 
@@ -199,9 +220,15 @@ for (const button of scopeButtons) button.addEventListener('click', renderHistor
 
 chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
   onDiscord = Boolean(tab?.url?.startsWith('https://discord.com/channels/'));
+  if (tab?.url?.startsWith('https://github.com/')) scanLabel = 'Scan my GitHub stars';
+  if (/^https:\/\/(?:www\.|old\.)?reddit\.com\//.test(tab?.url || '')) scanLabel = 'Scan my Reddit history';
+  if (/^https:\/\/(?:x|twitter)\.com\//.test(tab?.url || '')) scanLabel = 'Scan my X history';
+  scanBtn.textContent = scanLabel;
   discordScope.hidden = !onDiscord;
   void historyMessage('XAL_DISCORD_HISTORY_STATUS');
+  void refreshStatus();
 }).catch(() => {});
 window.setInterval(() => {
   if (!historyBusy) void historyMessage('XAL_DISCORD_HISTORY_STATUS');
+  void refreshStatus(true).catch(() => {});
 }, 1200);

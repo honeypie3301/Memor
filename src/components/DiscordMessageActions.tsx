@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { desktopBridge } from '../desktopBridge';
+import { desktopBridge, openExternalUrl } from '../desktopBridge';
 import { DISCORD_PACING_OPTIONS, readDiscordDelay } from '../lib/discordPreferences';
 import { parseRawMeta } from '../lib/activityStore';
 import type { ActivityEvent, DiscordManageJob } from '../types/activity';
@@ -26,6 +26,21 @@ export function DiscordMessageActions({ events }: { events: ActivityEvent[] }) {
   }), [events]);
   const selectedKey = events.map((event) => event.id).join('\n');
   const active = job?.state === 'queued' || job?.state === 'running';
+  const results = job?.action === 'edit' ? job.results ?? [] : [];
+  const failedCount = results.filter((result) => result.status === 'failed').length;
+
+  const retryFailed = async () => {
+    if (!job) return;
+    setStarting(true);
+    setError('');
+    try {
+      setJob(await desktopBridge.retryFailedDiscordEdits(job.id));
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setStarting(false);
+    }
+  };
 
   useEffect(() => { setConfirmed(false); }, [selectedKey, mode, find, replacement]);
   useEffect(() => {
@@ -76,6 +91,30 @@ export function DiscordMessageActions({ events }: { events: ActivityEvent[] }) {
             .then(setJob).catch((err) => setError(String(err)));
         }}>Stop Discord job</button>}
       </div>
+      {results.length > 0 && (
+        <details className="border border-neutral-800 px-3 py-2 text-xs text-neutral-300">
+          <summary className="cursor-pointer">
+            Batch results · {results.filter((result) => result.status === 'confirmed').length} confirmed · {failedCount} failed
+          </summary>
+          <ul className="mt-2 max-h-56 overflow-auto divide-y divide-neutral-900">
+            {results.map((result) => (
+              <li key={result.messageId} className="flex flex-wrap gap-x-3 gap-y-1 py-1.5">
+                <button type="button" className="font-mono text-neutral-300 underline underline-offset-2 hover:text-white"
+                  onClick={() => void openExternalUrl(result.jumpUrl).catch((err) => setError(String(err)))}>
+                  {result.messageId}
+                </button>
+                <span className="text-neutral-200">{result.status === 'pending' && !active ? 'not attempted' : result.status}</span>
+                {result.reason && <span className="text-neutral-400">{result.reason}</span>}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {!active && failedCount > 0 && (
+        <button type="button" className={BUTTON} disabled={starting} onClick={() => void retryFailed()}>
+          Retry failed edits ({failedCount})
+        </button>
+      )}
       {eligible && open && (
         <div className="border border-neutral-800 p-3 space-y-3">
           <div className="flex flex-wrap gap-2">

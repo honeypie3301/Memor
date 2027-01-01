@@ -271,6 +271,13 @@ impl Database {
                 )
                 .map_err(|e| format!("Enrich-by-id prepare failed: {e}"))?;
 
+            let mut community_snapshot_state = tx.prepare_cached(
+                "SELECT event_type FROM activities
+                 WHERE platform = ?1 AND LOWER(account_username) = LOWER(?2) AND post_id = ?3
+                   AND event_type IN (?4, ?5)
+                 ORDER BY captured_at DESC, rowid DESC LIMIT 1",
+            ).map_err(|e| format!("Community snapshot state prepare failed: {e}"))?;
+
             let mut latest_post_state_stmt = tx
                 .prepare_cached(
                     "SELECT id, event_type
@@ -323,7 +330,28 @@ impl Database {
                     }
                 }
 
-                if ev.dedupe_key.starts_with("sync:") {
+                if ev.dedupe_key.starts_with("sync:") && matches!(normalized_platform.as_str(), "reddit" | "github") {
+                    if let (Some(account), Some(post_id)) = (ev.account_username.as_deref(), ev.post_id.as_deref()) {
+                        let (first, second) = match ev.event_type.as_str() {
+                            "like" => ("like", "unlike"),
+                            "dislike" => ("dislike", "undislike"),
+                            "bookmark" => ("bookmark", "unbookmark"),
+                            _ => ("", ""),
+                        };
+                        if !first.is_empty() {
+                            let state = community_snapshot_state.query_row(
+                                params![normalized_platform, account, post_id, first, second],
+                                |row| row.get::<_, String>(0),
+                            ).ok();
+                            if state.as_deref() == Some(ev.event_type.as_str()) {
+                                duplicate_ids.push(ev.id.clone());
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                if ev.dedupe_key.starts_with("sync:") && !matches!(normalized_platform.as_str(), "reddit" | "github") {
                     let existing_match: Option<(String, String)> = match ev.event_type.as_str() {
                         "like" | "bookmark" => {
                             if let Some(pid) = ev.post_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -4687,8 +4715,8 @@ fn build_canonical_dedupe_key(
         raw_plat
     };
     let norm_event = event_type.trim().to_ascii_lowercase();
-    if norm_platform == "discord" {
-        // Message revisions and delete markers are intentionally separate records.
+    if matches!(norm_platform.as_str(), "discord" | "reddit" | "github") {
+        // Preserve separate transitions and account histories for these platforms.
         return format!("id:{id}");
     }
 
@@ -4830,6 +4858,58 @@ fn merge_dedupe_metadata(winner: &mut DedupeSurvivor, donor: &DedupeSurvivor) {
 #[cfg(test)]
 mod activity_undo_tests {
     use super::*;
+
+    #[test]
+    fn reddit_live_and_catch_up_events_appear_in_the_filtered_timeline() {
+        let dir = std::env::temp_dir().join(format!("memor-reddit-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&dir).unwrap();
+        let db = Database::open(&dir).unwrap();
+        let events: Vec<ActivityEvent> = [
+            ("live:reddit:vote", "like", "t3_feed"),
+            ("sync:reddit:saved", "bookmark", "t3_saved"),
+            ("reddit:comment:t1_reply", "comment", "t1_reply"),
+        ]
+        .into_iter()
+        .map(|(id, event_type, post_id)| serde_json::from_value(serde_json::json!({
+            "id": id, "dedupeKey": id, "platform": "reddit", "eventType": event_type,
+            "sourceOrigin": "live_extension", "postId": post_id, "accountUsername": "reader",
+            "postUrl": "https://www.reddit.com/comments/saved/",
+            "capturedAt": "2026-12-31T01:00:00Z"
+        })).unwrap())
+        .collect();
+        assert_eq!(db.insert_events_tx(&events).unwrap().0.len(), 3);
+        let result = db.query_activities(&ActivityFilter {
+            platform: "reddit".into(), search: String::new(), event_type: "all".into(),
+            source_origin: "all".into(), username: String::new(), date_from: String::new(),
+            date_to: String::new(), sort_order: "newest".into(), page: 1, page_size: 25,
+        }).unwrap();
+        assert_eq!(result.total_count, 3);
+        assert!(result.items.iter().all(|event| event.platform == "reddit"));
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn catch_up_deduplicates_stars_per_account_and_accepts_a_later_restar() {
+        let dir = std::env::temp_dir().join(format!("memor-stars-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&dir).unwrap();
+        let db = Database::open(&dir).unwrap();
+        let make = |id: &str, account: &str, event_type: &str, captured: &str| -> ActivityEvent {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "platform": "github", "eventType": event_type,
+                "sourceOrigin": "live_extension", "postId": "owner/repo", "accountUsername": account,
+                "capturedAt": captured, "dedupeKey": id,
+            })).unwrap()
+        };
+        let insert = |event| db.insert_events_tx(&[event]).unwrap().0.len();
+        assert_eq!(insert(make("live:first-star", "one", "bookmark", "2026-12-31T01:00:00Z")), 1);
+        assert_eq!(insert(make("sync:repeat", "one", "bookmark", "2026-12-31T02:00:00Z")), 0);
+        assert_eq!(insert(make("sync:other-account", "two", "bookmark", "2026-12-31T02:00:00Z")), 1);
+        assert_eq!(insert(make("live:unstar", "one", "unbookmark", "2026-12-31T03:00:00Z")), 1);
+        assert_eq!(insert(make("sync:restar", "one", "bookmark", "2026-12-31T04:00:00Z")), 1);
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn local_delete_returns_only_removed_rows_and_undo_preserves_existing_records() {

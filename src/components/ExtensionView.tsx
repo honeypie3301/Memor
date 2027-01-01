@@ -531,6 +531,16 @@ export function ExtensionView({
       </section>
 
       <section className="border border-neutral-800 bg-black p-4 space-y-2">
+        <h3 className="text-xs font-medium text-neutral-200">X, Reddit, and GitHub Catch-Up</h3>
+        <p className="text-xs text-neutral-400">
+          From a signed-in X or Reddit tab, choose Scan my history in Memor Sight. It opens a background tab
+          and saves history as it scrolls. You can keep working in other tabs. Start Catch-Up again after
+          closing the scan tab to continue from saved progress.
+          On GitHub, choose Scan my GitHub stars.
+        </p>
+      </section>
+
+      <section className="border border-neutral-800 bg-black p-4 space-y-2">
         <h3 className="text-xs font-medium text-neutral-200">Discord</h3>
         <p className="text-xs text-neutral-400">
           Open a Discord channel, DM, or Friends list and choose Scan Open Page in Memor Sight to capture loaded activity from that view.
@@ -549,7 +559,7 @@ export function ExtensionView({
         <div>
           <h3 className="text-xs font-medium text-neutral-200">Phone Catch-Up Scanner (X &amp; Facebook)</h3>
           <p className="mt-1 text-xs text-neutral-400">
-            Open and scroll your X Likes/Bookmarks/Following pages or Facebook Saved/Activity pages in your desktop browser with Memor Sight v{REQUIRED_EXTENSION_VERSION}+ enabled to automatically capture actions tapped on your phone. Repeat scans are deduplicated safely using stable{' '}
+            Run Catch-Up from a signed-in X tab, or open and scroll your Facebook Saved or Activity page with Memor Sight v{REQUIRED_EXTENSION_VERSION}+ enabled to capture actions tapped on your phone. Repeat scans are deduplicated using stable{' '}
             <code className="font-mono text-neutral-300">sync:...</code> keys.
           </p>
         </div>

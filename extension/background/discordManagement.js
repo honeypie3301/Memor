@@ -11,10 +11,10 @@ export function createDiscordManagement({ bridge, waitForTab, wait }) {
     return response?.ok ? response.json() : null;
   }
 
-  async function update(job, index, state, detail) {
+  async function update(job, index, state, detail, extras = {}) {
     return (await bridge(jobPath, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: job.id, worker, nextIndex: index, state, detail }),
+      body: JSON.stringify({ id: job.id, worker, nextIndex: index, state, detail, ...extras }),
     }))?.ok;
   }
 
@@ -109,15 +109,21 @@ export function createDiscordManagement({ bridge, waitForTab, wait }) {
         const loaded = inspected?.text !== undefined && inspected.accountId === job.accountId;
         if (!loaded || (job.action === 'delete' && inspected.text !== target.expectedText)) {
           skipped.push(target.messageId);
-          if (!await update(job, index + 1, 'running', 'Skipped a message that was unavailable or changed.')) return;
+          if (!await update(job, index + 1, 'running', 'Message unavailable or changed.', { outcome: 'failed' })) return;
           continue;
         }
         // The selected record can be an older revision of this exact message.
         // Use the confirmed live text for edits and check it again before submitting.
-        const replacement = job.action === 'edit' && job.find !== null
-          ? inspected.text.replaceAll(job.find, () => job.replacement) : job.replacement;
+        const previousPlan = job.editPlans?.[target.messageId];
+        if (previousPlan && ![previousPlan.original, previousPlan.replacement].includes(inspected.text)) {
+          skipped.push(target.messageId);
+          if (!await update(job, index + 1, 'running', 'Live text changed after the previous attempt. Review it before starting a new edit.', { outcome: 'failed' })) return;
+          continue;
+        }
+        const replacement = previousPlan?.replacement ?? (job.action === 'edit' && job.find !== null
+          ? inspected.text.replaceAll(job.find, () => job.replacement) : job.replacement);
         if (job.action === 'edit' && replacement === inspected.text) {
-          if (!await update(job, index + 1, 'running', 'The live text needs no change.')) return;
+          if (!await update(job, index + 1, 'running', 'The live text already matches the requested result or has no matching text.', { outcome: 'unchanged' })) return;
           continue;
         }
         if (job.action === 'edit' && (!replacement.trim() || replacement.length > 2000)) {
@@ -126,7 +132,8 @@ export function createDiscordManagement({ bridge, waitForTab, wait }) {
 
         if ((await readJob())?.id !== job.id) return;
         if (!await update(job, index, 'running', job.action === 'edit'
-          ? 'Opening Discord’s editor and saving the replacement.' : 'Opening Discord’s delete confirmation.')) return;
+          ? 'Opening Discord’s editor and saving the replacement.' : 'Opening Discord’s delete confirmation.',
+          job.action === 'edit' ? { editPlan: { original: inspected.text, replacement } } : {})) return;
         if (job.action === 'edit' && chrome.debugger && !debugTarget) {
           const candidate = { tabId: tab.id };
           if (channelOf((await chrome.tabs.get(tab.id)).url) !== target.channelId) {
@@ -151,11 +158,11 @@ export function createDiscordManagement({ bridge, waitForTab, wait }) {
             throw new Error(result?.detail || 'Discord did not confirm the change. Check the message before retrying.');
           }
           skipped.push(target.messageId);
-          if (!await update(job, index + 1, 'running', 'Skipped one edit. ' + result.detail)) return;
+          if (!await update(job, index + 1, 'running', result.detail || 'Discord did not accept the edit.', { outcome: 'failed' })) return;
           continue;
         }
         changed++;
-        if (!await update(job, index + 1, 'running', 'Discord confirmed ' + changed + ' changes.')) return;
+        if (!await update(job, index + 1, 'running', 'Discord confirmed the change.', { outcome: 'confirmed' })) return;
         if (index + 1 < job.targets.length) await wait(job.delayMs);
       }
       await update(job, index, 'completed', 'Discord confirmed ' + changed + ' changes.' +

@@ -173,11 +173,19 @@ fn get_discord_management(state: State<'_, AppState>) -> Result<Option<discord::
 }
 
 #[tauri::command]
+fn retry_failed_discord_edits(state: State<'_, AppState>, job_id: String) -> Result<discord::ManageJob, String> {
+    let mut slot = state.bridge.discord_management.lock().map_err(|_| "Discord management lock poisoned.")?;
+    let current = slot.as_ref().filter(|job| job.id == job_id).ok_or("The Discord batch changed.")?;
+    let retry = current.retry_failed()?;
+    *slot = Some(retry.clone());
+    Ok(retry)
+}
+
+#[tauri::command]
 fn stop_discord_management(state: State<'_, AppState>) -> Result<(), String> {
     let mut slot = state.bridge.discord_management.lock().map_err(|_| "Discord management lock poisoned.")?;
     if let Some(job) = slot.as_mut().filter(|job| matches!(job.state.as_str(), "queued" | "running")) {
-        job.state = "paused".into();
-        job.detail = "Stopped by you. Any already confirmed changes are kept.".into();
+        job.pause_interrupted("Stopped by you. Any already confirmed changes are kept.");
     }
     Ok(())
 }
@@ -1167,6 +1175,7 @@ fn main() {
             start_discord_management,
             get_discord_management,
             stop_discord_management,
+            retry_failed_discord_edits,
             build_rebuild_preview,
             start_rebuild,
             get_rebuild_state,

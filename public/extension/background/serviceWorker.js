@@ -1,3 +1,5 @@
+import { communityPlatform, scanCommunityHistory } from './communityHistory.js';
+import { automatedHistoryPlatform, createAutomatedHistory } from './automatedHistory.js';
 import { createDiscordHistoryCoordinator } from './discordHistoryCoordinator.js';
 import { createDiscordManagement } from './discordManagement.js';
 import { makeDiscordEvent } from './discordEvents.js';
@@ -5,6 +7,9 @@ import {
   acknowledgeEvents,
   enqueueEvent,
   enqueueEventsBatch,
+  enqueueHistoryBatch,
+  countHistoryRecords,
+  clearHistoryRecords,
   getPendingBatch,
   getPendingCount,
 } from '../storage/queue.js';
@@ -34,9 +39,10 @@ const X_TAB_URLS = ['https://x.com/*', 'https://twitter.com/*'];
 let syncInFlight = false;
 let resyncRequested = false;
 let backfillInFlight = false;
+const communityScans = new Set();
 
 function getExtensionVersion() {
-  return chrome.runtime.getManifest?.()?.version || '1.0.15';
+  return chrome.runtime.getManifest?.()?.version || '1.0.19';
 }
 
 async function readStagedDefaults() {
@@ -72,6 +78,8 @@ async function getBridgeConfig() {
     lastError: null,
     selectorDiagnostics: null,
     lastBackfillStatus: null,
+    communityScan: null,
+    automaticHistoryScan: null,
     rebuildCheckpoint: null,
   });
   if (!data.bridgeSecret) {
@@ -208,6 +216,22 @@ async function ensureObserverInjected(tabId) {
     })
     .catch(() => {});
 }
+
+const automatedHistory = createAutomatedHistory({
+  tabs: chrome.tabs,
+  waitForTab: waitForTabComplete,
+  wait,
+  enqueue: enqueueHistoryBatch,
+  count: countHistoryRecords,
+  clear: clearHistoryRecords,
+  sync: runSyncCycle,
+  report: (summary) => chrome.storage.local.set({ automaticHistoryScan: summary }),
+  load: async (key) => {
+    const checkpointKey = key || (await chrome.storage.local.get('activeHistoryCheckpoint')).activeHistoryCheckpoint;
+    return checkpointKey ? (await chrome.storage.local.get(checkpointKey))[checkpointKey] : null;
+  },
+  persist: (job) => chrome.storage.local.set({ [job.key]: job, activeHistoryCheckpoint: job.key }),
+});
 
 const discordHistory = createDiscordHistoryCoordinator({
   tabs: chrome.tabs,
@@ -693,6 +717,16 @@ async function injectIntoSupportedTabs() {
           .catch(() => {});
       }
     }
+    const redditTabs = await chrome.tabs.query({ url: [
+      'https://www.reddit.com/*', 'https://old.reddit.com/*', 'https://reddit.com/*',
+    ] });
+    for (const tab of redditTabs) {
+      if (typeof tab.id !== 'number') continue;
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        files: ['content/historyViewport.js', 'content/socialCapture.js', 'content/redditObserver.js'],
+      }).catch(() => {});
+    }
   } catch {
     // Ignore tab query errors during browser startup
   }
@@ -718,6 +752,7 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.runtime.onStartup.addListener(() => {
   ensureAlarm();
   injectIntoSupportedTabs();
+  void automatedHistory.resumeOnStartup();
   runSyncCycle();
 });
 
@@ -886,6 +921,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         currentWindow: true,
       });
       const tab = tabs?.[0];
+      if (automatedHistoryPlatform(tab?.url)) {
+        sendResponse(await automatedHistory.start(tab));
+        return;
+      }
+      if (tab?.id && communityPlatform(tab.url)) {
+        if (communityScans.has(tab.id)) {
+          sendResponse({ ok: false, error: 'A history scan is already running in this tab.' });
+          return;
+        }
+        communityScans.add(tab.id);
+        try {
+          const result = await scanCommunityHistory(tab, {
+            send: async (id, payload) => {
+              let response;
+              for (let attempt = 0; attempt < 10; attempt++) {
+                response = await chrome.tabs.sendMessage(id, payload).catch(() => null);
+                if (response && !response.loading) break;
+                await wait(250);
+              }
+              return response;
+            },
+            navigate: async (id, url) => {
+              await chrome.tabs.update(id, { url });
+              await waitForTabComplete(id);
+            },
+            save: enqueueEventsBatch,
+            report: (summary) => chrome.storage.local.set({ communityScan: summary }).catch(() => {}),
+            wait,
+          });
+          const syncResult = result.found > 0 ? await runSyncCycle() : null;
+          sendResponse({ ...result, syncResult });
+        } finally {
+          communityScans.delete(tab.id);
+        }
+        return;
+      }
       if (tab?.id && tab.url?.startsWith('https://discord.com/')) {
         const result = await chrome.tabs.sendMessage(tab.id, { type: 'XAL_SCAN_DISCORD', scope: message.discordScope }).catch(() => null);
         if (!Array.isArray(result?.records)) {
@@ -902,7 +973,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!tab?.id || !isSupportedPlatformUrl(tab.url)) {
         sendResponse({
           ok: false,
-          error: 'Open an X Likes, Bookmarks, Following, Bluesky, YouTube, or Facebook tab first to run catch-up scan.',
+          error: 'Open a supported social site in this tab to run Catch-Up.',
         });
         return;
       }
@@ -974,6 +1045,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         lastError: config.lastError,
         selectorDiagnostics: config.selectorDiagnostics,
         lastBackfillStatus: config.lastBackfillStatus,
+        communityScan: config.communityScan?.running && communityScans.size === 0
+          ? { ...config.communityScan, running: false, detail: 'The scan was interrupted. Records already queued are kept.' }
+          : config.communityScan,
+        automaticHistoryScan: config.automaticHistoryScan?.running && !automatedHistory.isRunning()
+          ? { ...config.automaticHistoryScan, running: false, resumable: true, detail: 'Catch-Up saved its place. Start Catch-Up again to resume.' }
+          : config.automaticHistoryScan,
         rebuildCheckpoint: config.rebuildCheckpoint,
       });
     })();

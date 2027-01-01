@@ -1627,6 +1627,7 @@
   const recentLiveFacebookKeys = new Map();
   const recentLiveFacebookUnlikeKeys = new Map();
   const scannedCatchupKeys = new Set();
+  let managedHistory = false;
   const diagnostics = {
     tweetContainersSeen: 0,
     actionButtonsClassified: 0,
@@ -2840,7 +2841,7 @@
     let bookmarks = 0;
     let follows = 0;
 
-    if (adapter.scanLikedSelector) {
+    if (adapter.scanLikedSelector && (!options.managed || pageKind === 'likes')) {
       const unlikeBtns = document.querySelectorAll(adapter.scanLikedSelector) || [];
       for (const btn of unlikeBtns) {
         if (adapter.id === 'x' && !btn.closest('article, [role="article"]')) continue;
@@ -2852,8 +2853,8 @@
           postMeta.postId ||
           (adapter.id === 'facebook' && postMeta.postUrl ? `url:${postMeta.postUrl.toLowerCase()}` : null);
         const cacheKey = `${adapter.id}:like:${dedupeTarget}`;
-        if (!dedupeTarget || scannedCatchupKeys.has(cacheKey)) continue;
-        scannedCatchupKeys.add(cacheKey);
+        if (!dedupeTarget || (!options.managed && scannedCatchupKeys.has(cacheKey))) continue;
+        if (!options.managed) scannedCatchupKeys.add(cacheKey);
         diagnostics.confirmedTransitions++;
         diagnostics.lastSignalAt = new Date().toISOString();
         likes += 1;
@@ -2879,8 +2880,8 @@
         const dedupeTarget =
           postMeta.postId || (postMeta.postUrl ? `url:${postMeta.postUrl.toLowerCase()}` : null);
         const cacheKey = `facebook:bookmark:${dedupeTarget}`;
-        if (!dedupeTarget || scannedCatchupKeys.has(cacheKey)) continue;
-        scannedCatchupKeys.add(cacheKey);
+        if (!dedupeTarget || (!options.managed && scannedCatchupKeys.has(cacheKey))) continue;
+        if (!options.managed) scannedCatchupKeys.add(cacheKey);
         diagnostics.confirmedTransitions++;
         diagnostics.lastSignalAt = new Date().toISOString();
         bookmarks += 1;
@@ -2904,8 +2905,8 @@
           const dedupeTarget =
             parsed.postId || (parsed.postUrl ? `url:${parsed.postUrl.toLowerCase()}` : null);
           const cacheKey = `facebook:bookmark:${dedupeTarget}`;
-          if (!dedupeTarget || scannedCatchupKeys.has(cacheKey)) continue;
-          scannedCatchupKeys.add(cacheKey);
+          if (!dedupeTarget || (!options.managed && scannedCatchupKeys.has(cacheKey))) continue;
+          if (!options.managed) scannedCatchupKeys.add(cacheKey);
           diagnostics.confirmedTransitions++;
           diagnostics.lastSignalAt = new Date().toISOString();
           bookmarks += 1;
@@ -2932,8 +2933,8 @@
         const target = extractFacebookFollowTarget(btn);
         const handleLower = (target?.targetUsername || '').trim().toLowerCase();
         const cacheKey = `facebook:follow:${handleLower}`;
-        if (!handleLower || scannedCatchupKeys.has(cacheKey)) continue;
-        scannedCatchupKeys.add(cacheKey);
+        if (!handleLower || (!options.managed && scannedCatchupKeys.has(cacheKey))) continue;
+        if (!options.managed) scannedCatchupKeys.add(cacheKey);
         diagnostics.confirmedTransitions++;
         diagnostics.lastSignalAt = new Date().toISOString();
         follows += 1;
@@ -2952,11 +2953,11 @@
     if (!likesOnly && adapter.id === 'x') {
       const removeBookmarkBtns =
         document.querySelectorAll('article[data-testid="tweet"] [data-testid="removeBookmark"]') || [];
-      for (const btn of removeBookmarkBtns) {
+      for (const btn of options.managed && pageKind !== 'bookmarks' ? [] : removeBookmarkBtns) {
         const postMeta = adapter.extractPostMetadata(btn);
         const cacheKey = `x:bookmark:${postMeta.postId}`;
-        if (!postMeta.postId || scannedCatchupKeys.has(cacheKey)) continue;
-        scannedCatchupKeys.add(cacheKey);
+        if (!postMeta.postId || (!options.managed && scannedCatchupKeys.has(cacheKey))) continue;
+        if (!options.managed) scannedCatchupKeys.add(cacheKey);
         diagnostics.confirmedTransitions++;
         diagnostics.lastSignalAt = new Date().toISOString();
         bookmarks += 1;
@@ -2975,12 +2976,12 @@
         document.querySelectorAll(
           '[data-testid="UserCell"] [data-testid$="-unfollow"], [data-testid="UserCell"] [data-testid="unfollow"]'
         ) || [];
-      for (const btn of followingBtns) {
+      for (const btn of options.managed && pageKind !== 'following' ? [] : followingBtns) {
         const target = extractXFollowTarget(btn);
         const handleLower = (target?.targetUsername || '').trim().toLowerCase();
         const cacheKey = `x:follow:${handleLower}`;
-        if (!handleLower || scannedCatchupKeys.has(cacheKey)) continue;
-        scannedCatchupKeys.add(cacheKey);
+        if (!handleLower || (!options.managed && scannedCatchupKeys.has(cacheKey))) continue;
+        if (!options.managed) scannedCatchupKeys.add(cacheKey);
         diagnostics.confirmedTransitions++;
         diagnostics.lastSignalAt = new Date().toISOString();
         follows += 1;
@@ -2996,10 +2997,10 @@
       }
     }
 
-    if (events.length > 0) {
+    if (!options.managed && events.length > 0) {
       sendMessageWithRetry({ type: 'XAL_RECORD_BATCH', events });
     }
-    return { found: events.length, likes, bookmarks, follows, pageKind };
+    return { found: events.length, likes, bookmarks, follows, pageKind, ...(options.managed ? { events } : {}) };
   }
 
   function scanVisibleLikedPosts() {
@@ -3009,11 +3010,11 @@
 
   let catchupScanTimer = null;
   function scheduleCatchupPageScan() {
-    if (!detectCatchupPageKind()) return;
+    if (managedHistory || !detectCatchupPageKind()) return;
     if (catchupScanTimer) return;
     catchupScanTimer = window.setTimeout(() => {
       catchupScanTimer = null;
-      scanVisibleCatchupItems();
+      if (!managedHistory) scanVisibleCatchupItems();
     }, 900);
   }
 
@@ -3526,6 +3527,45 @@
     if (message?.type === 'XAL_SCAN_LIKES') {
       const res = scanVisibleLikedPosts();
       sendResponse(res);
+      return false;
+    }
+    if (message?.type === 'XAL_AUTO_HISTORY_ACCOUNT' && resolvePlatformObserver().id === 'x') {
+      sendResponse({ account: readXLoggedInAccount().accountUsername });
+      return false;
+    }
+    if (message?.type === 'XAL_AUTO_HISTORY_FINISH') {
+      managedHistory = false;
+      sendResponse({ ok: true });
+      return false;
+    }
+    if (message?.type === 'XAL_AUTO_HISTORY_PAGE' && resolvePlatformObserver().id === 'x') {
+      managedHistory = true;
+      const account = readXLoggedInAccount().accountUsername;
+      const view = detectCatchupPageKind();
+      if (!account || account.toLowerCase() !== message.account?.toLowerCase() || view !== message.view) {
+        sendResponse({ error: 'Waiting for the signed-in X history page.', loading: true });
+        return false;
+      }
+      const issue = detectXSafetyIssue();
+      if (issue) {
+        sendResponse({ error: 'X interrupted Catch-Up (' + issue + ').' });
+        return false;
+      }
+      const viewport = globalThis.memorHistoryViewport?.(view === 'following'
+        ? '[data-testid="primaryColumn"] [data-testid="UserCell"]'
+        : '[data-testid="primaryColumn"] article[data-testid="tweet"]');
+      if (!viewport) {
+        sendResponse({ error: 'Refresh the automated X tab to load the history scanner.' });
+        return false;
+      }
+      if (message.scroll) {
+        const moved = viewport.signature === message.signature && !viewport.end && !viewport.busy && viewport.scroll();
+        sendResponse({ moved });
+        return false;
+      }
+      const result = scanVisibleCatchupItems({ managed: true });
+      sendResponse({ events: result.events || [], signature: viewport.signature, end: viewport.end, busy: viewport.busy,
+        anchors: viewport.anchors, bottom: viewport.bottom });
       return false;
     }
     if (message?.type === 'XAL_SCAN_CATCHUP') {

@@ -524,7 +524,7 @@ function normalizeGenericPostUrl(url: string | null | undefined): string | null 
 
 export function buildCanonicalActivityKey(ev: ActivityEvent): string {
   const normPlatform = normalizePlatformId(ev.platform);
-  if (normPlatform === 'discord') return `id:${ev.id}`;
+  if (['discord', 'reddit', 'github'].includes(normPlatform)) return `id:${ev.id}`;
   const normEvent = ev.eventType.trim().toLowerCase();
 
   if (normEvent === 'follow' || normEvent === 'unfollow') {
