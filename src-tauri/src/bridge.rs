@@ -482,6 +482,39 @@ fn run_bridge_loop(
                 .to_string();
                 json_response(200, &body)
             }
+            (Method::Get, "/api/v1/captions/platform") => {
+                let platform = parse_query_string(query, "platform").unwrap_or_default();
+                let after = tauri::Url::parse(&format!("http://localhost/?{query}")).ok()
+                    .and_then(|url| url.query_pairs().find(|(key, _)| key == "after").map(|(_, value)| value.into_owned()))
+                    .unwrap_or_default();
+                if !matches!(platform.as_str(), "instagram" | "facebook" | "bsky" | "youtube" | "reddit" | "pinterest") {
+                    json_response(400, "{\"error\":\"Unsupported caption platform\"}")
+                } else {
+                    match db.platform_caption_targets(&platform, &after) {
+                        Ok(targets) => json_response(200, &serde_json::json!({ "targets": targets }).to_string()),
+                        Err(err) => json_response(500, &serde_json::json!({ "error": err }).to_string()),
+                    }
+                }
+            }
+            (Method::Post, "/api/v1/captions/platform") => {
+                let platform = parse_query_string(query, "platform").unwrap_or_default();
+                let mut body = String::new();
+                let _ = request.as_reader().take(512 * 1024).read_to_string(&mut body);
+                match serde_json::from_str::<Vec<(String, String)>>(&body) {
+                    Ok(updates) if updates.len() <= 200 &&
+                        matches!(platform.as_str(), "instagram" | "facebook" | "bsky" | "youtube" | "reddit" | "pinterest") =>
+                    {
+                        match db.update_platform_captions(&platform, &updates) {
+                            Ok(count) => {
+                                if count > 0 { let _ = app.emit("activities_updated", true); }
+                                json_response(200, &serde_json::json!({ "updatedRows": count }).to_string())
+                            }
+                            Err(err) => json_response(500, &serde_json::json!({ "error": err }).to_string()),
+                        }
+                    }
+                    _ => json_response(400, "{\"error\":\"Invalid platform caption update\"}"),
+                }
+            }
             (Method::Get, "/api/v1/captions/missing") => {
                 let ext_ver = parse_query_string(query, "v");
                 bridge.record_extension_heartbeat(ext_ver.as_deref());
@@ -601,6 +634,7 @@ fn run_bridge_loop(
                         if payload.events.len() > 250 {
                             json_response(400, "{\"error\":\"Batch limit exceeded (max 250)\"}")
                         } else {
+                            let submitted = payload.events.len();
                             let valid_events: Vec<ActivityEvent> = payload
                                 .events
                                 .into_iter()
@@ -626,7 +660,7 @@ fn run_bridge_loop(
                                     let out = BatchSyncResponse {
                                         ack_ids,
                                         duplicate_ids,
-                                        rejected: 0,
+                                        rejected: submitted.saturating_sub(confirmed as usize),
                                         server_time: chrono::Utc::now().to_rfc3339(),
                                         backfill_requested: bridge
                                             .backfill_requested

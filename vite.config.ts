@@ -2,11 +2,13 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, type UserConfig} from 'vite';
 
-export default defineConfig(() => {
+export default defineConfig((): UserConfig => {
+  const desktopBuild = process.env.MEMOR_DESKTOP_BUILD === '1';
   return {
     base: process.env.VITE_BASE_PATH || './',
+    publicDir: desktopBuild ? false : 'public',
     plugins: [
       react(),
       tailwindcss(),
@@ -21,6 +23,14 @@ export default defineConfig(() => {
             return;
           }
           const distDir = path.resolve(import.meta.dirname, 'dist');
+          if (desktopBuild) {
+            const publicDir = path.resolve(import.meta.dirname, 'public');
+            // The desktop stages its own embedded extension. Public downloads are for the website.
+            fs.cpSync(publicDir, distDir, {recursive: true, filter: (entry) => {
+              const topLevel = path.relative(publicDir, entry).split(path.sep)[0];
+              return topLevel !== 'extension' && topLevel !== 'build_memor_tauri.bat';
+            }});
+          }
           const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {

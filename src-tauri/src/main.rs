@@ -294,7 +294,7 @@ fn retry_failed_rebuild_items(
 #[tauri::command]
 fn request_x_account_check(state: State<'_, AppState>, platform: Option<String>) -> Result<RebuildState, String> {
     let platform = platform.unwrap_or_else(|| "x".into());
-    if !matches!(platform.as_str(), "x" | "bsky" | "youtube" | "facebook" | "discord") {
+    if !matches!(platform.as_str(), "x" | "bsky" | "youtube" | "facebook" | "discord" | "instagram") {
         return Err("Unsupported Restoration platform.".into());
     }
     *state.bridge.account_check_platform.lock().map_err(|_| "Account check lock poisoned.")? = platform;

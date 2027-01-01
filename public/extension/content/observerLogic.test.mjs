@@ -19,7 +19,17 @@ import {
   normalizeFacebookReactionLabel,
   isSupportedPlatformUrl,
   detectBrowserName,
+  extensionDetailsUrl,
 } from './observerLogic.js';
+
+test('extension details use the current browser and installation ID', () => {
+  assert.equal(extensionDetailsUrl('Chrome/140.0 OPR/120.0', 'installed-opera-id'),
+    'opera://extensions/?id=installed-opera-id');
+  assert.equal(extensionDetailsUrl('Chrome/140.0 Edg/140.0', 'installed-edge-id'),
+    'edge://extensions/?id=installed-edge-id');
+  assert.equal(extensionDetailsUrl('Chrome/140.0', 'installed-chrome-id'),
+    'chrome://extensions/?id=installed-chrome-id');
+});
 
 test('classifyControlState & resolveTransitionEventType detect real state flips', () => {
   const beforeLike = classifyControlState({ dataTestId: 'like', ariaLabel: 'Like', ariaPressed: 'false' });

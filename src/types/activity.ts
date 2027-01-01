@@ -9,7 +9,15 @@ export type ActivityEventType =
   | 'unbookmark'
   | 'follow'
   | 'unfollow'
-  | 'comment';
+  | 'comment'
+  | 'rating'
+  | 'review'
+  | 'interest'
+  | 'collection'
+  | 'share'
+  | 'repost'
+  | 'unrepost'
+  | 'track';
 
 export type SourceOrigin = 'live_extension' | 'archive_import';
 

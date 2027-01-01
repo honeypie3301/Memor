@@ -47,6 +47,7 @@ lto = false
 strip = true
 panic = "abort"
 codegen-units = 16
+incremental = true
 
 [profile.release.build-override]
 opt-level = 0
@@ -54,6 +55,7 @@ opt-level = 0
 # Keep dependencies optimized and spend less time optimizing Memor's own executable.
 [profile.release.package.memor]
 opt-level = 1
+codegen-units = 64
 
 # Tauri compresses frontend assets during code generation. Keep that encoder optimized
 # even when it is compiled as a build dependency.

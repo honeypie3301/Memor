@@ -20,6 +20,7 @@ const PLATFORM_TABS = {
   youtube: { home: 'https://www.youtube.com/', patterns: ['https://www.youtube.com/*'] },
   facebook: { home: 'https://www.facebook.com/', patterns: ['https://*.facebook.com/*'] },
   discord: { home: 'https://discord.com/channels/@me', patterns: ['https://discord.com/*'] },
+  instagram: { home: 'https://www.instagram.com/', patterns: ['https://www.instagram.com/*'] },
 };
 const COOLDOWN_POLL_STEP_MS = 2000;
 
@@ -213,6 +214,7 @@ export function createRebuildCoordinator({
           youtube: ['www.youtube.com', 'youtube.com'],
           facebook: ['www.facebook.com', 'facebook.com', 'web.facebook.com'],
           discord: ['discord.com'],
+          instagram: ['www.instagram.com'],
         };
         if (!expectedHosts[platform]?.includes(targetHost) || !targetUrl.startsWith('https://')) {
           return await pauseWithReason(run.id, 'invalid_target', 'The target does not belong to the selected platform.', item.id, 'unavailable');

@@ -69,7 +69,7 @@
         font-size: 11px;
         margin-bottom: 4px;
       }
-      input {
+      input, select {
         width: 100%;
         height: 30px;
         padding: 0 8px;
@@ -79,7 +79,7 @@
         font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
         font-size: 11px;
       }
-      input:focus {
+      input:focus, select:focus {
         outline: none;
         border-color: #737373;
       }
@@ -119,6 +119,24 @@
         font-size: 11px;
         word-break: break-word;
       }
+      [hidden] { display: none !important; }
+      .scope-picker { width: 100%; min-width: 0; position: relative; }
+      #scopeTrigger { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 28px; background: #000; border: 1px solid #333; font: 11px monospace; padding: 0 9px; text-align: left; }
+      #scopeTrigger:hover, #scopeTrigger[aria-expanded="true"] { border-color: #fff; }
+      #scopeValue { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .scope-chevron { width: 7px; height: 7px; border: solid #aaa; border-width: 0 1px 1px 0; transform: rotate(45deg); margin: -4px 2px 0 8px; flex: none; }
+      #scopeOptions { margin: 3px 0 0; padding: 2px; max-height: 145px; overflow: auto; list-style: none; background: #000; border: 1px solid #444; }
+      #scopeOptions::-webkit-scrollbar { width: 6px; }
+      #scopeOptions::-webkit-scrollbar-track { background: #0c0c0c; }
+      #scopeOptions::-webkit-scrollbar-thumb { background: #555; border: 1px solid #0c0c0c; }
+      #scopeOptions::-webkit-scrollbar-thumb:hover { background: #888; }
+      #scopeOptions::-webkit-scrollbar-button { display: none; }
+      #scopeOptions [role="option"] { display: flex; justify-content: space-between; width: 100%; border: 0; background: #000; color: #ddd; text-align: left; padding: 6px 9px; font: 11px monospace; }
+      #scopeOptions [role="option"]:hover, #scopeOptions [role="option"]:focus-visible { background: #222; }
+      #scopeOptions [aria-selected="true"] { background: #fff; color: #000; }
+      .scan-actions { margin: 6px 0 0; }
+      .scan-actions button { min-height: 30px; height: auto; line-height: 1.25; padding: 5px 8px; }
+      #cancelScanBtn, #cancelBackfillBtn { flex: 0 0 auto; white-space: nowrap; }
     </style>
   </head>
   <body>
@@ -176,14 +194,31 @@
         <div id="historyStatus" class="notice mono" role="status"></div>
       </div>
       <div class="row" style="margin-top: 8px;">
-        <button id="scanBtn" type="button">Scan Open Page (Catch-Up)</button>
+        <div id="historyScopeLabel" class="field scope-picker" hidden>
+          <label id="scopeCaption" for="scopeTrigger">History to scan</label>
+          <button id="scopeTrigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="scopeOptions" aria-labelledby="scopeCaption scopeValue">
+            <span id="scopeValue">All history</span><span class="scope-chevron" aria-hidden="true"></span>
+          </button>
+          <ul id="scopeOptions" role="listbox" aria-labelledby="scopeCaption" hidden></ul>
+        </div>
       </div>
-      <div class="row" style="margin-top: 8px;">
-        <button id="backfillBtn" type="button">Update Missing X Captions</button>
+      <div class="row scan-actions">
+        <button id="scanBtn" type="button">Scan Open Page (Catch-Up)</button>
+        <button id="cancelScanBtn" type="button" hidden>Stop scan</button>
+      </div>
+      <div class="row scan-actions" id="captionActions" hidden>
+        <button id="backfillBtn" type="button" hidden>Update missing captions</button>
+        <button id="cancelBackfillBtn" type="button" hidden>Stop caption scan</button>
+      </div>
+      <div id="captionStatus" class="notice mono" role="status" hidden></div>
+      <div class="row scan-actions">
+        <button id="manageExtensionBtn" type="button">Open Memor Sight extension page</button>
       </div>
 
       <div id="noticeBox" class="notice mono">Extension ID: —</div>
+      <div id="readerStatus" class="notice mono" role="status" hidden></div>
     </div>
-    <script src="popup.js"></script>
+    <script src="../content/personalPlatforms.js"></script>
+    <script type="module" src="popup.js"></script>
   </body>
 </html>

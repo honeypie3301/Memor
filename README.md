@@ -1,8 +1,16 @@
 # Memor
 
-**Windows desktop app.** In File Explorer, double-click [`build_memor_tauri.bat`](./build_memor_tauri.bat) to build the app. When the build finishes, open `Memor.exe` from your **Downloads** folder.
+## Quick setup on Windows
 
-Local-first social activity archiver for Windows paired with the **Memor Sight** Manifest V3 browser extension. Automatically records likes, unlikes, bookmarks, removed bookmarks, follows, and unfollows into a local SQLite database, and imports historical account archives.
+1. On GitHub, click **Code → Download ZIP** and extract it. In the extracted folder, double-click [`build_memor_tauri.bat`](./build_memor_tauri.bat). When it finishes, open **Downloads → Memor.exe**.
+2. In Memor, open **Extension** and click **Prepare Extension Files**, then **Copy Path**. Next to Chrome, Edge, or Opera, click **Open Extensions**.
+3. In the browser, turn on **Developer mode**, click **Load unpacked**, and paste the copied folder path into the folder picker. Select that folder.
+4. Open **Memor Sight** from the browser’s Extensions menu. If it shows **Unpaired**, copy the pairing secret from Memor’s **Extension** page, paste it into the popup, and click **Save & Pair**. The popup should show **Connected**.
+5. Refresh any social tabs you already had open. Try saving or liking a post and check **Activity** in Memor. To bring in older activity, open Memor Sight on the site and choose a history scan.
+
+After an update, open the new `Memor.exe`. In the Memor Sight popup, click **Open Memor Sight extension page**, click **Reload** on the browser’s extension page, then refresh the social tabs. For an older popup without the shortcut, use **Extension → Open Extensions** in Memor.
+
+Memor keeps your activity in a local database. Memor Sight queues it while the desktop app is closed.
 
 ## Key Features
 
@@ -20,6 +28,7 @@ Local-first social activity archiver for Windows paired with the **Memor Sight**
 - On Reddit, Memor Sight captures confirmed saves and removals, upvotes and downvotes and their removals, and newly posted comments it can verify as yours.
 - Start Catch-Up from any signed-in X or Reddit tab with **Scan my X history** or **Scan my Reddit history**. Memor Sight opens a background tab and reads X Likes, Bookmarks, and Following or Reddit Saved, Upvoted, Downvoted, and Comments. You can switch tabs while it runs. Use the same button to resume after closing the scan tab. An interrupted scan can also reopen at browser startup. Paginated history resumes from its saved page. Infinite feeds reload earlier items to reach the checkpoint without saving them twice.
 - Catch-Up adds visible activity. It cannot infer when a star, save, or vote was removed on another device.
+- From a signed-in Instagram, Pinterest, or IMDb tab, use the platform's Catch-Up button in Memor Sight. The scanner reads account history exposed in the browser and visits discovered collections, boards, sections, and lists. Individual views that the site does not expose stay marked unfinished in the popup.
 
 ## Discord
 

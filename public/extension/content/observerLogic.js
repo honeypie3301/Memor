@@ -671,3 +671,9 @@ export function detectBrowserName(userAgent) {
   if (ua.includes('chrome/')) return 'chrome';
   return 'chromium';
 }
+
+export function extensionDetailsUrl(userAgent, extensionId) {
+  const browser = detectBrowserName(userAgent);
+  const scheme = browser === 'edge' ? 'edge' : browser.startsWith('opera') ? 'opera' : 'chrome';
+  return `${scheme}://extensions/?id=${encodeURIComponent(extensionId)}`;
+}

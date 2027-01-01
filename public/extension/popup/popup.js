@@ -1,3 +1,5 @@
+import { extensionDetailsUrl } from '../content/observerLogic.js';
+
 const browserTag = document.getElementById('browserTag');
 const statusVal = document.getElementById('statusVal');
 const pendingVal = document.getElementById('pendingVal');
@@ -20,10 +22,75 @@ for (const button of scopeButtons) {
   });
 }
 const scanBtn = document.getElementById('scanBtn');
+const cancelScanBtn = document.getElementById('cancelScanBtn');
+const scopePicker = document.getElementById('historyScopeLabel');
+const scopeTrigger = document.getElementById('scopeTrigger');
+const scopeValue = document.getElementById('scopeValue');
+const scopeOptions = document.getElementById('scopeOptions');
+let chosenScope = 'all';
+function showScopes(open, focus = false) {
+  scopeTrigger.setAttribute('aria-expanded', String(open));
+  scopeOptions.hidden = !open;
+  if (open) scopeOptions.querySelector('[aria-selected="true"]')?.focus();
+  else if (focus) scopeTrigger.focus();
+}
+scopeTrigger.addEventListener('click', () => showScopes(scopeOptions.hidden));
+scopeTrigger.addEventListener('keydown', (event) => {
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); showScopes(true); }
+});
+scopeOptions.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') { event.preventDefault(); showScopes(false, true); return; }
+  const options = [...scopeOptions.querySelectorAll('button')];
+  const index = options.indexOf(document.activeElement);
+  const nav = { ArrowDown: (index + 1) % options.length, ArrowUp: (index + options.length - 1) % options.length,
+    Home: 0, End: options.length - 1 };
+  if (Object.hasOwn(nav, event.key)) { event.preventDefault(); options[nav[event.key]]?.focus(); }
+});
+document.addEventListener('pointerdown', (event) => {
+  if (!scopePicker.contains(event.target)) showScopes(false);
+});
+cancelScanBtn.addEventListener('click', async () => {
+  await chrome.runtime.sendMessage({ type: 'XAL_CANCEL_CATCH_UP' });
+  await refreshStatus(true);
+});
 let scanLabel = 'Scan Open Page (Catch-Up)';
+let historyPlatform = null;
+let captionAction = 'Update missing captions';
 let showingAutomaticScan = false;
 const backfillBtn = document.getElementById('backfillBtn');
+const cancelBackfillBtn = document.getElementById('cancelBackfillBtn');
+const captionActions = document.getElementById('captionActions');
+const captionStatus = document.getElementById('captionStatus');
 const noticeBox = document.getElementById('noticeBox');
+const readerStatus = document.getElementById('readerStatus');
+
+document.getElementById('manageExtensionBtn').addEventListener('click', async () => {
+  const url = extensionDetailsUrl(navigator.userAgent, chrome.runtime.id);
+  try {
+    await chrome.tabs.create({ url });
+  } catch {
+    noticeBox.textContent = `Open ${url} in the address bar to reload Memor Sight.`;
+  }
+});
+
+function renderCaptionScan({ running, stopping, detail } = {}) {
+  captionActions.hidden = backfillBtn.hidden && !running;
+  cancelBackfillBtn.hidden = !running;
+  cancelBackfillBtn.disabled = Boolean(stopping);
+  backfillBtn.disabled = Boolean(running);
+  backfillBtn.textContent = running ? 'Updating captions...' : captionAction;
+  captionStatus.textContent = detail || '';
+  captionStatus.hidden = !detail || (captionActions.hidden && !running);
+}
+
+async function refreshReaderStatus() {
+  if (!['instagram', 'pinterest', 'imdb'].includes(historyPlatform)) return;
+  const status = await chrome.runtime.sendMessage({ type: 'XAL_PERSONAL_HISTORY_TAB_STATUS' }).catch(() => null);
+  readerStatus.hidden = false;
+  readerStatus.textContent = status
+    ? `Page reader active. ${status.clicks} clicks · ${status.recognized} recognized · ${status.queued} queued.${status.latest ? ' ' + status.latest : ''}`
+    : 'Page reader unavailable. Refresh this tab and check Memor Sight’s site access.';
+}
 
 function formatDate(iso) {
   if (!iso) return 'Never';
@@ -33,15 +100,20 @@ function formatDate(iso) {
 }
 
 async function refreshStatus(automaticOnly = false) {
-  const status = await chrome.runtime.sendMessage({ type: 'XAL_GET_STATUS' });
+  const status = await chrome.runtime.sendMessage({ type: 'XAL_GET_STATUS', historyPlatform });
   if (!status) return;
 
-  const version = status.extensionVersion || '1.0.19';
+  const version = status.extensionVersion || chrome.runtime.getManifest().version;
+  renderCaptionScan(status.captionScan);
   const scan = status.automaticHistoryScan;
-  const isAutomatic = ['x', 'reddit'].includes(scan?.community);
+  const isAutomatic = Boolean(scan?.community);
+  cancelScanBtn.hidden = !scan?.running;
+  const scanStatus = scan && `${scan.detail} ${scan.found} captured. ${status.pendingCount ?? 0} pending sync.` +
+    (status.lastError ? ` ${status.lastError}` : '');
   if (automaticOnly) {
     if (isAutomatic && (scan.running || showingAutomaticScan)) {
-      noticeBox.textContent = `${scan.detail} ${scan.found} captured.`;
+      pendingVal.textContent = String(status.pendingCount ?? 0);
+      noticeBox.textContent = scanStatus;
     }
     showingAutomaticScan = isAutomatic && Boolean(scan.running);
     return;
@@ -59,9 +131,9 @@ async function refreshStatus(automaticOnly = false) {
   if (status.hasSecret && !secretInput.value) {
     secretInput.placeholder = 'Configured (enter new secret to replace)';
   }
-  if (isAutomatic && (scan.running || (scan.community === 'x' ? scanLabel.includes('my X') : scanLabel.includes('Reddit')))) {
+  if (isAutomatic && (scan.running || scanLabel.toLowerCase() === `scan my ${scan.community} history`)) {
     showingAutomaticScan = Boolean(scan.running);
-    noticeBox.textContent = `${scan.detail} ${scan.found} captured.`;
+    noticeBox.textContent = scanStatus;
   } else if (status.lastError) {
     noticeBox.textContent = `${status.lastError} | ID: ${status.extensionId}`;
   } else if (status.rebuildCheckpoint?.activePhase && status.rebuildCheckpoint.activePhase !== 'idle') {
@@ -109,7 +181,8 @@ scanBtn.addEventListener('click', async () => {
   scanBtn.disabled = true;
   scanBtn.textContent = 'Scanning...';
   try {
-    const res = await chrome.runtime.sendMessage({ type: 'XAL_SCAN_ACTIVE_TAB', discordScope: scanScope });
+    const res = await chrome.runtime.sendMessage({ type: 'XAL_SCAN_ACTIVE_TAB', discordScope: scanScope,
+      historyScope: chosenScope });
     await refreshStatus();
     if (res?.ok && !res.automatic) {
       if (res.community) {
@@ -138,24 +211,24 @@ scanBtn.addEventListener('click', async () => {
 });
 
 backfillBtn.addEventListener('click', async () => {
-  backfillBtn.disabled = true;
-  backfillBtn.textContent = 'Updating...';
-  noticeBox.textContent = 'Checking missing X captions via Memor Sight...';
+  renderCaptionScan({ running: true, detail: 'Checking missing captions...' });
   try {
-    const res = await chrome.runtime.sendMessage({ type: 'XAL_UPDATE_MISSING_X_CAPTIONS' });
+    const res = await chrome.runtime.sendMessage({ type: 'XAL_REPAIR_PLATFORM_CAPTIONS' });
     await refreshStatus();
-    if (res?.ok) {
-      if (res.missingRows === 0 && res.updatedRows === 0) {
-        noticeBox.textContent = 'No missing X captions found.';
-      } else {
-        noticeBox.textContent = `Updated ${res.updatedRows} row(s) across ${res.resolvedPosts} post(s). ${res.remainingPosts} post(s) remaining.`;
-      }
-    } else if (res?.error) {
-      noticeBox.textContent = res.error;
-    }
-  } finally {
-    backfillBtn.disabled = false;
-    backfillBtn.textContent = 'Update Missing X Captions';
+    if (res?.error) noticeBox.textContent = res.error;
+  } catch {
+    renderCaptionScan({ detail: 'Memor Sight did not respond.' });
+  }
+});
+
+cancelBackfillBtn.addEventListener('click', async () => {
+  cancelBackfillBtn.disabled = true;
+  try {
+    await chrome.runtime.sendMessage({ type: 'XAL_CANCEL_CAPTION_SCAN' });
+    await refreshStatus(true);
+  } catch {
+    cancelBackfillBtn.disabled = false;
+    noticeBox.textContent = 'Memor Sight did not respond to the stop request.';
   }
 });
 
@@ -223,12 +296,46 @@ chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
   if (tab?.url?.startsWith('https://github.com/')) scanLabel = 'Scan my GitHub stars';
   if (/^https:\/\/(?:www\.|old\.)?reddit\.com\//.test(tab?.url || '')) scanLabel = 'Scan my Reddit history';
   if (/^https:\/\/(?:x|twitter)\.com\//.test(tab?.url || '')) scanLabel = 'Scan my X history';
+  historyPlatform = globalThis.memorPersonalPlatforms.platformOf(tab?.url);
+  const captionPlatform = globalThis.memorPersonalPlatforms.captionPlatform(tab?.url);
+  const captionLabel = { x: 'X', instagram: 'Instagram', facebook: 'Facebook', bsky: 'Bluesky', youtube: 'YouTube', reddit: 'Reddit', pinterest: 'Pinterest' }[captionPlatform];
+  backfillBtn.hidden = !captionLabel;
+  if (captionLabel) {
+    captionAction = `Update missing ${captionLabel} captions`;
+    backfillBtn.textContent = captionAction;
+  }
+  const label = { instagram: 'Instagram', pinterest: 'Pinterest', imdb: 'IMDb', spotify: 'Spotify' }[historyPlatform];
+  if (label) scanLabel = `Scan my ${label} history`;
+  const scopePlatform = historyPlatform || (scanLabel.includes('my X') ? 'x' : scanLabel.includes('Reddit') ? 'reddit' : null);
+  const sections = globalThis.memorPersonalPlatforms.historyScopes[scopePlatform];
+  if (sections) {
+    for (const [value, title] of [['all', 'All history'], ...Object.entries(sections)]) {
+      const option = document.createElement('button');
+      option.type = 'button';
+      option.setAttribute('role', 'option');
+      option.setAttribute('aria-selected', String(chosenScope === value));
+      option.textContent = title;
+      option.addEventListener('click', () => {
+        chosenScope = value;
+        scopeValue.textContent = title;
+        for (const child of scopeOptions.querySelectorAll('button')) child.setAttribute('aria-selected', String(child === option));
+        showScopes(false, true);
+      });
+      const row = document.createElement('li');
+      row.setAttribute('role', 'presentation');
+      row.append(option);
+      scopeOptions.append(row);
+    }
+    scopePicker.hidden = false;
+  }
   scanBtn.textContent = scanLabel;
   discordScope.hidden = !onDiscord;
   void historyMessage('XAL_DISCORD_HISTORY_STATUS');
   void refreshStatus();
+  void refreshReaderStatus();
 }).catch(() => {});
 window.setInterval(() => {
   if (!historyBusy) void historyMessage('XAL_DISCORD_HISTORY_STATUS');
   void refreshStatus(true).catch(() => {});
+  void refreshReaderStatus();
 }, 1200);

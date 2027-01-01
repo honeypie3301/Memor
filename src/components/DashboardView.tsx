@@ -47,6 +47,22 @@ function formatEventLabel(type: ActivityEvent['eventType'], platform?: string): 
       return platform === 'youtube' ? 'UNSUBSCRIBED' : 'UNFOLLOWED';
     case 'comment':
       return 'COMMENTED';
+    case 'rating':
+      return 'RATED';
+    case 'review':
+      return 'REVIEWED';
+    case 'interest':
+      return 'INTEREST';
+    case 'collection':
+      return 'COLLECTION';
+    case 'share':
+      return 'SHARED';
+    case 'repost':
+      return 'REPOSTED';
+    case 'unrepost':
+      return 'REMOVED REPOST';
+    case 'track':
+      return 'PLAYLIST TRACK';
   }
 }
 

@@ -1708,7 +1708,7 @@
     }
     return {
       dataTestId: el.getAttribute('data-testid') || '',
-      ariaLabel,
+      ariaLabel: ariaLabel || globalThis.memorControlHints?.label(el) || '',
       ariaPressed,
       textContent: el.textContent || '',
     };
@@ -2775,7 +2775,8 @@
     if (adapter.id === 'youtube' && tryWatchYouTubeCommentSubmit(target, false)) {
       return;
     }
-    const control = findActionControl(target, adapter);
+    const hinted = globalThis.memorControlHints?.remember(event);
+    const control = findActionControl(target, adapter) || hinted;
     if (!control) {
       if (adapter.id === 'facebook') {
         watchFacebookFallbackClick(target, adapter);
@@ -3542,20 +3543,21 @@
       managedHistory = true;
       const account = readXLoggedInAccount().accountUsername;
       const view = detectCatchupPageKind();
-      if (!account || account.toLowerCase() !== message.account?.toLowerCase() || view !== message.view) {
-        sendResponse({ error: 'Waiting for the signed-in X history page.', loading: true });
-        return false;
-      }
       const issue = detectXSafetyIssue();
       if (issue) {
         sendResponse({ error: 'X interrupted Catch-Up (' + issue + ').' });
+        return false;
+      }
+      if (!account || account.toLowerCase() !== message.account?.toLowerCase() || view !== message.view) {
+        sendResponse(account && account.toLowerCase() !== message.account?.toLowerCase()
+          ? { error: 'The signed-in X account changed during Catch-Up.' } : { loading: true, accountVerified: Boolean(account) });
         return false;
       }
       const viewport = globalThis.memorHistoryViewport?.(view === 'following'
         ? '[data-testid="primaryColumn"] [data-testid="UserCell"]'
         : '[data-testid="primaryColumn"] article[data-testid="tweet"]');
       if (!viewport) {
-        sendResponse({ error: 'Refresh the automated X tab to load the history scanner.' });
+        sendResponse(null);
         return false;
       }
       if (message.scroll) {

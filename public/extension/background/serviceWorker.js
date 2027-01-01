@@ -39,10 +39,13 @@ const X_TAB_URLS = ['https://x.com/*', 'https://twitter.com/*'];
 let syncInFlight = false;
 let resyncRequested = false;
 let backfillInFlight = false;
+let captionScanController;
+let captionScanStatus;
+const liveInstagramReads = new Map();
 const communityScans = new Set();
 
 function getExtensionVersion() {
-  return chrome.runtime.getManifest?.()?.version || '1.0.19';
+  return chrome.runtime.getManifest().version;
 }
 
 async function readStagedDefaults() {
@@ -205,6 +208,84 @@ async function bridgeFetch(config, path, init = {}) {
   return resp;
 }
 
+async function repairPlatformCaptions() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const platform = globalThis.memorPersonalPlatforms.captionPlatform(tab?.url);
+  if (!platform || typeof tab.id !== 'number') return { error: 'Open a supported caption platform.' };
+  if (platform === 'x') return runMissingXCaptionBackfill({ resetSession: true, fromDesktopTrigger: false });
+  if (backfillInFlight) return { error: 'A caption repair is already running.' };
+  backfillInFlight = true;
+  captionScanController = new AbortController();
+  const { signal } = captionScanController;
+  captionScanStatus = 'Checking missing captions...';
+  try {
+    const config = await getBridgeConfig();
+    if (!config.bridgeSecret) throw new Error('Pair Memor Sight with the desktop app before repairing captions.');
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      files: ['content/personalPlatforms.js', 'content/captionReader.js'],
+    });
+    const path = `/api/v1/captions/platform?platform=${platform}`;
+    const cache = new Map();
+    let after = '';
+    let updatedRows = 0;
+    let checked = 0;
+    let blocked;
+    while (!signal.aborted && !blocked) {
+      const response = await bridgeFetch(config, `${path}&after=${encodeURIComponent(after)}`);
+      if (!response.ok) throw new Error(`Memor could not list caption targets (HTTP ${response.status}).`);
+      const { targets } = await response.json();
+      if (!targets?.length) break;
+      const updates = [];
+      for (const [id, url] of targets) {
+        if (signal.aborted) break;
+        after = id;
+        if (!cache.has(url)) {
+          const result = await chrome.tabs.sendMessage(tab.id, { type: 'XAL_READ_PLATFORM_CAPTION', url }).catch(() => null);
+          if (!result) throw new Error('The caption reader lost its browser tab.');
+          if (result.blocked) { blocked = result.blocked; break; }
+          cache.set(url, result.caption || null);
+          await wait(100);
+        }
+        checked += 1;
+        if (cache.get(url)) updates.push([id, cache.get(url)]);
+      }
+      if (updates.length) {
+        const saved = await bridgeFetch(config, path, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(updates),
+        });
+        if (!saved.ok) throw new Error(`Memor could not save captions (HTTP ${saved.status}).`);
+        updatedRows += (await saved.json()).updatedRows || 0;
+      }
+      if (!signal.aborted) captionScanStatus = `Updated ${updatedRows} records · ${checked} checked.`;
+    }
+    captionScanStatus = `${signal.aborted ? 'Caption scan stopped. ' : ''}Updated ${updatedRows} records · ${checked} checked.` +
+      (blocked ? ` The site stopped the scan (HTTP ${blocked}).` : '');
+    return { ok: true, checked, updatedRows, blocked, cancelled: signal.aborted };
+  } catch (error) {
+    captionScanStatus = error.message;
+    throw error;
+  } finally {
+    backfillInFlight = false;
+    captionScanController = undefined;
+  }
+}
+
+async function enrichLiveInstagramEvent(event, sender) {
+  if (event.platform !== 'instagram' || event.postText || typeof sender.tab?.id !== 'number' ||
+      sender.frameId !== 0 || globalThis.memorPersonalPlatforms.platformOf(sender.url) !== 'instagram' ||
+      typeof event.postId !== 'string' || !/^[\w-]{3,32}$/.test(event.postId)) return event;
+  const key = `${sender.tab.id}:${event.postId}`;
+  if (!liveInstagramReads.has(key)) {
+    const lookup = chrome.tabs.sendMessage(sender.tab.id, {
+      type: 'XAL_READ_PLATFORM_CAPTION', url: event.postUrl, instagramCode: event.postId,
+    }, { frameId: 0 }).catch(() => null).finally(() => liveInstagramReads.delete(key));
+    liveInstagramReads.set(key, lookup);
+  }
+  const result = await liveInstagramReads.get(key);
+  return result?.caption ? { ...event, postText: result.caption } : event;
+}
+
 async function ensureObserverInjected(tabId) {
   if (!chrome.scripting?.executeScript) return;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -212,7 +293,7 @@ async function ensureObserverInjected(tabId) {
   await chrome.scripting
     .executeScript({
       target: { tabId },
-      files: ['content/xObserver.js'],
+      files: ['content/controlHints.js', 'content/historyViewport.js', 'content/xObserver.js'],
     })
     .catch(() => {});
 }
@@ -220,12 +301,24 @@ async function ensureObserverInjected(tabId) {
 const automatedHistory = createAutomatedHistory({
   tabs: chrome.tabs,
   waitForTab: waitForTabComplete,
+  repairReader: async (tabId) => {
+    const tab = await chrome.tabs.get(tabId);
+    const platform = automatedHistoryPlatform(tab?.url);
+    if (platform === 'x' || platform === 'reddit') {
+      await chrome.scripting.executeScript({ target: { tabId }, files: platform === 'x'
+        ? ['content/controlHints.js', 'content/historyViewport.js', 'content/xObserver.js']
+        : ['content/controlHints.js', 'content/historyViewport.js', 'content/socialCapture.js', 'content/redditObserver.js'] });
+    } else if (platform) await injectPersonalHistory(tab);
+  },
   wait,
   enqueue: enqueueHistoryBatch,
   count: countHistoryRecords,
   clear: clearHistoryRecords,
   sync: runSyncCycle,
-  report: (summary) => chrome.storage.local.set({ automaticHistoryScan: summary }),
+  report: (summary) => chrome.storage.local.set({
+    automaticHistoryScan: summary,
+    [`historyStatus:${summary.community}`]: { ...summary, extensionVersion: getExtensionVersion() },
+  }),
   load: async (key) => {
     const checkpointKey = key || (await chrome.storage.local.get('activeHistoryCheckpoint')).activeHistoryCheckpoint;
     return checkpointKey ? (await chrome.storage.local.get(checkpointKey))[checkpointKey] : null;
@@ -302,14 +395,14 @@ function triggerRebuildInBackground() {
   rebuildCoordinator.runRebuildCycle().catch(() => {});
 }
 
-async function waitForTabComplete(tabId, timeoutMs = 15000) {
+async function waitForTabComplete(tabId, timeoutMs = 15000, signal) {
   if (!chrome.tabs?.get || !chrome.tabs?.onUpdated) {
     await wait(2500);
     return;
   }
   try {
     const existing = await chrome.tabs.get(tabId);
-    if (existing?.status === 'complete') return;
+    if (existing?.status === 'complete' || signal?.aborted) return;
   } catch {
     return;
   }
@@ -320,6 +413,7 @@ async function waitForTabComplete(tabId, timeoutMs = 15000) {
       done = true;
       clearTimeout(timer);
       chrome.tabs.onUpdated.removeListener(onUpdated);
+      signal?.removeEventListener('abort', finish);
       resolve();
     };
     const onUpdated = (updatedId, changeInfo) => {
@@ -329,10 +423,11 @@ async function waitForTabComplete(tabId, timeoutMs = 15000) {
     };
     const timer = setTimeout(finish, timeoutMs);
     chrome.tabs.onUpdated.addListener(onUpdated);
+    signal?.addEventListener('abort', finish, { once: true });
   });
 }
 
-async function extractCaptionFromTempTab(target) {
+async function extractCaptionFromTempTab(target, signal) {
   if (!chrome.tabs?.create || !chrome.tabs?.remove || !chrome.tabs?.sendMessage) {
     return null;
   }
@@ -345,16 +440,17 @@ async function extractCaptionFromTempTab(target) {
     const tabId = createdTab?.id;
     if (typeof tabId !== 'number') return null;
 
-    await waitForTabComplete(tabId, 10000);
+    await waitForTabComplete(tabId, 10000, signal);
+    if (signal.aborted) return null;
     await wait(600);
 
     const deadline = Date.now() + 5500;
-    while (Date.now() < deadline) {
+    while (!signal.aborted && Date.now() < deadline) {
       if (chrome.scripting?.executeScript) {
         await chrome.scripting
           .executeScript({
             target: { tabId },
-            files: ['content/xObserver.js'],
+            files: ['content/controlHints.js', 'content/historyViewport.js', 'content/xObserver.js'],
           })
           .catch(() => {});
       }
@@ -386,6 +482,7 @@ async function extractCaptionFromTempTab(target) {
 }
 
 async function reportBackfillStatus(config, payload) {
+  if (!captionScanController?.signal.aborted || payload.state !== 'running') captionScanStatus = payload.message;
   const statusRecord = {
     ...payload,
     extensionVersion: getExtensionVersion(),
@@ -436,6 +533,9 @@ export async function runMissingXCaptionBackfill(options = {}) {
     return { ok: false, error: 'Caption update is already running.' };
   }
   backfillInFlight = true;
+  captionScanController = new AbortController();
+  const { signal } = captionScanController;
+  captionScanStatus = 'Checking missing X captions...';
   let config = null;
   let totalPosts = 0;
   let checkedPosts = 0;
@@ -494,7 +594,7 @@ export async function runMissingXCaptionBackfill(options = {}) {
     let phase1Done = Boolean(existingSession);
     let finalRemainingPosts = 0;
 
-    while (true) {
+    while (!signal.aborted) {
       const listResp = await bridgeFetch(config, `/api/v1/captions/missing?limit=200&v=${versionParam}`, {
         method: 'GET',
       });
@@ -514,6 +614,7 @@ export async function runMissingXCaptionBackfill(options = {}) {
       }
 
       const summary = await listResp.json();
+      if (signal.aborted) break;
       if (fromDesktopTrigger && summary?.backfillRequested === false) {
         await saveBackfillSession(null);
         await reportBackfillStatus(config, {
@@ -596,12 +697,13 @@ export async function runMissingXCaptionBackfill(options = {}) {
           const openUpdates = [];
           const seenOpenKeys = new Set();
           for (const tab of openTabs) {
+            if (signal.aborted) break;
             if (typeof tab.id !== 'number') continue;
             if (chrome.scripting?.executeScript) {
               await chrome.scripting
                 .executeScript({
                   target: { tabId: tab.id },
-                  files: ['content/xObserver.js'],
+                  files: ['content/controlHints.js', 'content/historyViewport.js', 'content/xObserver.js'],
                 })
                 .catch(() => {});
             }
@@ -655,8 +757,10 @@ export async function runMissingXCaptionBackfill(options = {}) {
       }
 
       for (const target of chunk) {
+        if (signal.aborted) break;
         const key = targetKey(target);
-        const found = await extractCaptionFromTempTab(target);
+        const found = await extractCaptionFromTempTab(target, signal);
+        if (signal.aborted) break;
         attemptedSet.add(key);
         checkedPosts += 1;
         if (found) {
@@ -681,6 +785,13 @@ export async function runMissingXCaptionBackfill(options = {}) {
         await wait(250);
       }
     }
+    await saveBackfillSession(null);
+    await postCaptionUpdates(config, [], true);
+    await reportBackfillStatus(config, {
+      state: 'idle', message: `Caption scan stopped. Updated ${updatedRows} rows.`,
+      checkedPosts, totalPosts, resolvedPosts, updatedRows, skippedPosts, error: null,
+    });
+    return { ok: true, cancelled: true, updatedRows, resolvedPosts, remainingPosts: finalRemainingPosts };
   } catch (err) {
     const error = err instanceof Error ? err.message : 'Unable to update missing X captions.';
     await persistProgress();
@@ -700,6 +811,7 @@ export async function runMissingXCaptionBackfill(options = {}) {
     };
   } finally {
     backfillInFlight = false;
+    captionScanController = undefined;
   }
 }
 
@@ -712,7 +824,7 @@ async function injectIntoSupportedTabs() {
         await chrome.scripting
           .executeScript({
             target: { tabId: tab.id },
-            files: ['content/xObserver.js'],
+            files: ['content/controlHints.js', 'content/historyViewport.js', 'content/xObserver.js'],
           })
           .catch(() => {});
       }
@@ -724,12 +836,27 @@ async function injectIntoSupportedTabs() {
       if (typeof tab.id !== 'number') continue;
       await chrome.scripting.executeScript({
         target: { tabId: tab.id },
-        files: ['content/historyViewport.js', 'content/socialCapture.js', 'content/redditObserver.js'],
+        files: ['content/controlHints.js', 'content/historyViewport.js', 'content/socialCapture.js', 'content/redditObserver.js'],
       }).catch(() => {});
     }
+    const historyTabs = await chrome.tabs.query({ url: [
+      'https://instagram.com/*', 'https://www.instagram.com/*', 'https://*.pinterest.com/*', 'https://imdb.com/*', 'https://www.imdb.com/*', 'https://open.spotify.com/*',
+    ] });
+    await Promise.all(historyTabs.filter((tab) => typeof tab.id === 'number').map(injectPersonalHistory));
   } catch {
     // Ignore tab query errors during browser startup
   }
+}
+
+function injectPersonalHistory(tab) {
+  return chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    files: globalThis.memorPersonalPlatforms.platformOf(tab.url) === 'spotify'
+      ? ['content/controlHints.js', 'content/historyViewport.js', 'content/spotifyHistory.js']
+      : globalThis.memorPersonalPlatforms.platformOf(tab.url) === 'instagram'
+        ? ['content/controlHints.js', 'content/personalPlatforms.js', 'content/captionReader.js', 'content/historyViewport.js', 'content/personalHistory.js']
+        : ['content/controlHints.js', 'content/personalPlatforms.js', 'content/historyViewport.js', 'content/personalHistory.js'],
+  }).catch(() => {});
 }
 
 async function ensureAlarm() {
@@ -758,18 +885,22 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === SYNC_ALARM_NAME) {
+    void automatedHistory.recoverWorker();
     runSyncCycle();
   }
 });
 
 if (chrome.tabs?.onUpdated) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (changeInfo.status === 'complete' && globalThis.memorPersonalPlatforms.platformOf(tab?.url)) {
+      void injectPersonalHistory(tab);
+    }
     if (changeInfo.status === 'complete' && isSupportedPlatformUrl(tab?.url)) {
       if (chrome.scripting?.executeScript) {
         chrome.scripting
           .executeScript({
             target: { tabId },
-            files: ['content/xObserver.js'],
+            files: ['content/controlHints.js', 'content/historyViewport.js', 'content/xObserver.js'],
           })
           .catch(() => {});
       }
@@ -777,6 +908,12 @@ if (chrome.tabs?.onUpdated) {
     }
   });
 }
+
+chrome.tabs?.onActivated?.addListener(({ tabId }) => {
+  void chrome.tabs.get(tabId).then((tab) => {
+    if (globalThis.memorPersonalPlatforms.platformOf(tab.url) && tab.status === 'complete') return injectPersonalHistory(tab);
+  }).catch(() => {});
+});
 
 if (chrome.tabs?.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => {
@@ -832,7 +969,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === 'XAL_RECORD_EVENT' && message.event) {
     (async () => {
-      await enqueueEvent(message.event);
+      await enqueueEvent(await enrichLiveInstagramEvent(message.event, sender));
       const count = await getPendingCount();
       await updateBadge(count);
       const config = await getBridgeConfig();
@@ -910,6 +1047,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === 'XAL_CANCEL_CATCH_UP') {
+    sendResponse({ ok: automatedHistory.stop() });
+    return false;
+  }
+
   if (message.type === 'XAL_SCAN_ACTIVE_TAB') {
     (async () => {
       if (!chrome.tabs?.query) {
@@ -921,8 +1063,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         currentWindow: true,
       });
       const tab = tabs?.[0];
-      if (automatedHistoryPlatform(tab?.url)) {
-        sendResponse(await automatedHistory.start(tab));
+      const historyPlatform = automatedHistoryPlatform(tab?.url);
+      if (historyPlatform) {
+        if (['instagram', 'pinterest', 'imdb', 'spotify'].includes(historyPlatform) && typeof tab.id === 'number') {
+          await injectPersonalHistory(tab);
+        }
+        sendResponse(await automatedHistory.start(tab, message.historyScope || 'all'));
         return;
       }
       if (tab?.id && communityPlatform(tab.url)) {
@@ -981,7 +1127,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         await chrome.scripting
           .executeScript({
             target: { tabId: tab.id },
-            files: ['content/xObserver.js'],
+            files: ['content/controlHints.js', 'content/historyViewport.js', 'content/xObserver.js'],
           })
           .catch(() => {});
       }
@@ -1012,6 +1158,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === 'XAL_REPAIR_PLATFORM_CAPTIONS') {
+    if (sender.url !== chrome.runtime.getURL('popup/popup.html')) return false;
+    repairPlatformCaptions().then(sendResponse).catch((error) => sendResponse({ error: error.message }));
+    return true;
+  }
+
+  if (message.type === 'XAL_CANCEL_CAPTION_SCAN') {
+    if (sender.url !== chrome.runtime.getURL('popup/popup.html')) return false;
+    if (captionScanController) {
+      captionScanStatus = 'Stopping the caption scan...';
+      captionScanController.abort();
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (message.type === 'XAL_UPDATE_MISSING_X_CAPTIONS') {
     runMissingXCaptionBackfill({ resetSession: true, fromDesktopTrigger: false }).then(sendResponse);
     return true;
@@ -1033,6 +1195,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       const config = await getBridgeConfig();
       const pendingCount = await getPendingCount();
+      const platform = ['instagram', 'pinterest', 'imdb', 'spotify'].includes(message.historyPlatform) ? message.historyPlatform : null;
+      const scanKey = platform && `historyStatus:${platform}`;
+      const siteScan = scanKey ? (await chrome.storage.local.get(scanKey).catch(() => ({})))[scanKey] : null;
+      const automaticScan = config.automaticHistoryScan?.running ? config.automaticHistoryScan :
+        (platform ? siteScan : config.automaticHistoryScan);
       sendResponse({
         extensionId: chrome.runtime.id,
         extensionVersion: getExtensionVersion(),
@@ -1045,15 +1212,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         lastError: config.lastError,
         selectorDiagnostics: config.selectorDiagnostics,
         lastBackfillStatus: config.lastBackfillStatus,
+        captionScan: { running: backfillInFlight, stopping: Boolean(captionScanController?.signal.aborted), detail: captionScanStatus },
         communityScan: config.communityScan?.running && communityScans.size === 0
           ? { ...config.communityScan, running: false, detail: 'The scan was interrupted. Records already queued are kept.' }
           : config.communityScan,
-        automaticHistoryScan: config.automaticHistoryScan?.running && !automatedHistory.isRunning()
-          ? { ...config.automaticHistoryScan, running: false, resumable: true, detail: 'Catch-Up saved its place. Start Catch-Up again to resume.' }
-          : config.automaticHistoryScan,
+        automaticHistoryScan: automaticScan?.running && !automatedHistory.isRunning()
+          ? { ...automaticScan, running: false, resumable: true, detail: 'Catch-Up saved its place. Start Catch-Up again to resume.' }
+          : automaticScan,
         rebuildCheckpoint: config.rebuildCheckpoint,
       });
     })();
+    return true;
+  }
+
+  if (message.type === 'XAL_PERSONAL_HISTORY_TAB_STATUS') {
+    if (sender.url !== chrome.runtime.getURL('popup/popup.html')) return false;
+    (async () => {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!globalThis.memorPersonalPlatforms.platformOf(tab?.url)) return null;
+      const getStatus = () => chrome.tabs.sendMessage(tab.id, { type: 'XAL_PERSONAL_HISTORY_DIAGNOSTICS' }).catch(() => null);
+      const status = await getStatus();
+      if (status) return status;
+      await injectPersonalHistory(tab);
+      return getStatus();
+    })().then(sendResponse).catch(() => sendResponse(null));
     return true;
   }
 

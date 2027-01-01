@@ -220,9 +220,11 @@
     if (!who) return;
     const row = path.find((node) => node?.matches?.(ENTITY));
     const item = itemOf(row);
-    const control = path.find((node) => node?.matches?.('button, [role="button"], [role="menuitem"], a, [vote-type], [data-click-id="upvote"], [data-click-id="downvote"], .arrow'));
+    const control = path.find((node) => node?.matches?.('button, [role="button"], [role="menuitem"], a, [vote-type], [data-click-id="upvote"], [data-click-id="downvote"], .arrow')) ||
+      globalThis.memorControlHints?.remember(event);
     if (!control) return;
-    const label = (control.getAttribute('aria-label') || control.getAttribute('title') || control.textContent || '').trim();
+    const label = (control.getAttribute('aria-label') || control.getAttribute('title') ||
+      globalThis.memorControlHints?.label(control) || control.textContent || '').trim();
     const voteNode = path.find((node) => node?.hasAttribute?.('vote-type') || node?.hasAttribute?.('data-click-id'));
     const vote = voteNode?.getAttribute('vote-type') || voteNode?.getAttribute('data-click-id');
     const direction = ['up', 'upvote'].includes(vote) || /^upvote\b/i.test(label) || control.matches('.arrow.up, .arrow.upmod') ? 1

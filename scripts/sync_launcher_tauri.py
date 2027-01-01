@@ -19,6 +19,7 @@ INCLUDE_FILES = [
     "tsconfig.json",
     "vite.config.ts",
     "scripts/frontend_cache.mjs",
+    "scripts/builder_wait.ps1",
     "metadata.json",
     "public/favicon.svg",
 ]
@@ -26,7 +27,6 @@ INCLUDE_FILES = [
 INCLUDE_DIRS = [
     "src",
     "extension",
-    "public/extension",
     "src-tauri",
 ]
 
@@ -197,6 +197,7 @@ pushd "%BUILD_DIR%"
 if errorlevel 1 goto :fail_pushd
 
 set "VITE_CONFIG_NATIVE_IGNORE_WARNING=true"
+set "MEMOR_DESKTOP_BUILD=1"
 set "CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse"
 set "CL=/MP"
 if defined NUMBER_OF_PROCESSORS set "CARGO_BUILD_JOBS=%NUMBER_OF_PROCESSORS%"
@@ -274,8 +275,10 @@ echo [DONE] Replaced %DEST_EXE% cleanly.
 :refresh_icons
 where ie4uinit.exe >nul 2>nul
 if not errorlevel 1 ie4uinit.exe -show
+title Memor - Portable Windows Builder
+powershell -NoProfile -ExecutionPolicy Bypass -File "scripts/builder_wait.ps1"
+if errorlevel 1 pause
 popd
-pause
 exit /b 0
 
 :fail_mkdir

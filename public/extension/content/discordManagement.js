@@ -40,7 +40,7 @@
   function findControl(root, pattern, selector = 'button, [role="button"], [role="menuitem"]') {
     return Array.from(root.querySelectorAll(selector)).find((node) =>
       visible(node) && !node.disabled && node.getAttribute('aria-disabled') !== 'true' &&
-      [node.getAttribute('aria-label'), node.getAttribute('title'), node.textContent]
+      [node.getAttribute('aria-label'), node.getAttribute('title'), node.textContent, globalThis.memorControlHints?.label(node)]
         .some((label) => pattern.test((label || '').trim())));
   }
 

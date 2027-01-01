@@ -11,7 +11,7 @@ function fingerprint() {
 
   const hash = createHash('sha256');
   hash.update(JSON.stringify([input, process.version, process.platform, process.arch,
-    process.env.VITE_BASE_PATH, process.env.NODE_ENV]));
+    process.env.VITE_BASE_PATH, process.env.NODE_ENV, process.env.MEMOR_DESKTOP_BUILD]));
   if (existsSync('package-lock.json')) hash.update(readFileSync('package-lock.json'));
 
   for (const entry of readdirSync('dist', { recursive: true }).sort()) {

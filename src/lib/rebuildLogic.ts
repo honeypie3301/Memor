@@ -222,6 +222,8 @@ function isRestorationTarget(platform: string, follow: boolean, raw: string): bo
   try { url = new URL(raw); } catch { return false; }
   if (url.protocol !== 'https:') return false;
   const { hostname, pathname } = url;
+  if (platform === 'instagram') return hostname === 'www.instagram.com' &&
+    (follow ? /^\/[\w.]+\/?$/ : /^\/(?:p|reel|tv)\/[\w-]+\/?$/).test(pathname);
   if (platform === 'discord') return follow && hostname === 'discord.com' && /^\/users\/\d{1,20}$/.test(pathname);
   if (platform === 'bsky') return hostname === 'bsky.app' && (follow ? /^\/profile\/[^/]+$/ : /^\/profile\/[^/]+\/post\/[^/]+$/).test(pathname);
   if (platform === 'youtube') {

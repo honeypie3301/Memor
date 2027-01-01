@@ -764,7 +764,7 @@ export function RebuildView({ onRefreshParent }: RebuildViewProps) {
             <SharpSelect
               ariaLabel="Restoration platform"
               value={platform}
-              options={['x', 'bsky', 'youtube', 'facebook', 'discord'].map((id) => ({ value: id, label: getPlatformLabel(id) }))}
+              options={['x', 'bsky', 'youtube', 'facebook', 'discord', 'instagram'].map((id) => ({ value: id, label: getPlatformLabel(id) }))}
               onChange={(id) => {
                 setScope((current) => ({ ...current, platform: id, sourceAccount: '' }));
                 setConfirmedChecked(false);
@@ -777,6 +777,10 @@ export function RebuildView({ onRefreshParent }: RebuildViewProps) {
               onChange={(foreground) => setScope((current) => ({ ...current, foreground }))}
             />
           </div>
+          <p className="text-xs text-neutral-400">
+            Rebuild can apply actions on X, Bluesky, YouTube, Facebook, Discord, and Instagram.
+            GitHub, Reddit, Pinterest, IMDb, and Spotify currently support capture.
+          </p>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div className="space-y-2">
               <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-neutral-400">
@@ -791,7 +795,7 @@ export function RebuildView({ onRefreshParent }: RebuildViewProps) {
                 <SharpCheckbox
                   checked={scope.includeBookmarks}
                   label="Bookmarks (2nd)"
-                  disabled={platform === 'discord'}
+                  disabled={platform === 'discord' || platform === 'instagram'}
                   onChange={(checked) => setScope((s) => ({ ...s, includeBookmarks: checked }))}
                 />
                 <SharpCheckbox

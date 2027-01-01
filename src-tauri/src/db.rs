@@ -21,12 +21,13 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use zip::ZipArchive;
 
-const INSERT_ACTIVITY_SQL: &str = "INSERT OR IGNORE INTO activities (
+const INSERT_ACTIVITY_SQL: &str = "INSERT INTO activities (
         id, platform, event_type, source_origin, account_username, account_display_name,
         post_id, post_url, post_text, post_author_handle, post_author_name,
         target_username, target_display_name, target_url,
         activity_at, captured_at, source_browser, dedupe_key, raw_meta
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)";
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+    ON CONFLICT DO NOTHING";
 
 fn insert_activity(stmt: &mut rusqlite::Statement<'_>, ev: &ActivityEvent, platform: &str) -> rusqlite::Result<usize> {
     stmt.execute(params![
@@ -81,7 +82,7 @@ impl Database {
             "CREATE TABLE IF NOT EXISTS activities (
                 id TEXT PRIMARY KEY,
                 platform TEXT NOT NULL DEFAULT 'x',
-                event_type TEXT NOT NULL CHECK(event_type IN ('like','unlike','dislike','undislike','bookmark','unbookmark','follow','unfollow','comment')),
+                event_type TEXT NOT NULL CHECK(event_type IN ('like','unlike','dislike','undislike','bookmark','unbookmark','follow','unfollow','comment','rating','review','interest','collection','share','repost','unrepost','track')),
                 source_origin TEXT NOT NULL CHECK(source_origin IN ('live_extension','archive_import')),
                 account_username TEXT,
                 account_display_name TEXT,
@@ -271,10 +272,24 @@ impl Database {
                 )
                 .map_err(|e| format!("Enrich-by-id prepare failed: {e}"))?;
 
+            let mut enrich_imdb_title = tx.prepare_cached(
+                "UPDATE activities SET post_text = ?1 || CASE
+                   WHEN substr(post_text, length(post_id) + 1, 3) = ' · '
+                     THEN substr(post_text, length(post_id) + 1)
+                   WHEN event_type = 'rating' AND json_valid(raw_meta)
+                     AND json_type(raw_meta, '$.rating') = 'integer'
+                     THEN ' · ' || json_extract(raw_meta, '$.rating') || '/10'
+                   ELSE '' END
+                 WHERE platform = 'imdb' AND post_id = ?2
+                   AND (post_text IS NULL OR post_text = '' OR post_text = post_url OR post_text = post_id
+                     OR substr(post_text, 1, length(post_id) + 3) = post_id || ' · ')",
+            ).map_err(|e| format!("IMDb title repair prepare failed: {e}"))?;
+
             let mut community_snapshot_state = tx.prepare_cached(
-                "SELECT event_type FROM activities
+                "SELECT event_type, id FROM activities
                  WHERE platform = ?1 AND LOWER(account_username) = LOWER(?2) AND post_id = ?3
                    AND event_type IN (?4, ?5)
+                   AND (?1 != 'instagram' OR json_extract(CASE WHEN json_valid(raw_meta) THEN raw_meta ELSE '{}' END, '$.group') IS NULL)
                  ORDER BY captured_at DESC, rowid DESC LIMIT 1",
             ).map_err(|e| format!("Community snapshot state prepare failed: {e}"))?;
 
@@ -330,22 +345,31 @@ impl Database {
                     }
                 }
 
-                if ev.dedupe_key.starts_with("sync:") && matches!(normalized_platform.as_str(), "reddit" | "github") {
+                let instagram_snapshot = normalized_platform == "instagram" && ev.dedupe_key.starts_with("history:") &&
+                    ev.raw_meta.as_deref().and_then(|raw| serde_json::from_str::<JsonValue>(raw).ok())
+                        .is_some_and(|meta| meta["group"].is_null());
+                if instagram_snapshot || (ev.dedupe_key.starts_with("sync:") && matches!(normalized_platform.as_str(), "reddit" | "github")) {
                     if let (Some(account), Some(post_id)) = (ev.account_username.as_deref(), ev.post_id.as_deref()) {
                         let (first, second) = match ev.event_type.as_str() {
                             "like" => ("like", "unlike"),
                             "dislike" => ("dislike", "undislike"),
                             "bookmark" => ("bookmark", "unbookmark"),
+                            "repost" => ("repost", "unrepost"),
+                            "follow" => ("follow", "unfollow"),
                             _ => ("", ""),
                         };
                         if !first.is_empty() {
                             let state = community_snapshot_state.query_row(
                                 params![normalized_platform, account, post_id, first, second],
-                                |row| row.get::<_, String>(0),
+                                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
                             ).ok();
-                            if state.as_deref() == Some(ev.event_type.as_str()) {
-                                duplicate_ids.push(ev.id.clone());
-                                continue;
+                            if let Some((event_type, id)) = state {
+                                if event_type == ev.event_type {
+                                    enrich_by_id_stmt.execute(params![ev.post_text, ev.post_author_handle,
+                                        ev.account_username, ev.raw_meta, id]).map_err(|err| err.to_string())?;
+                                    duplicate_ids.push(ev.id.clone());
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -409,6 +433,19 @@ impl Database {
 
                 let changed = insert_activity(&mut stmt, ev, &normalized_platform)
                     .map_err(|e| format!("Insert failed: {e}"))?;
+
+                if normalized_platform == "imdb" {
+                    if let (Some(id), Some(meta)) = (&ev.post_id, &ev.raw_meta) {
+                        if let Ok(metadata) = serde_json::from_str::<JsonValue>(meta) {
+                            if let Some(title) = metadata["mediaTitle"].as_str().map(str::trim)
+                                .filter(|title| !title.is_empty() && title.len() <= 1000 && *title != id && !title.starts_with("http"))
+                            {
+                                enrich_imdb_title.execute(params![title, id])
+                                    .map_err(|e| format!("IMDb title repair failed: {e}"))?;
+                            }
+                        }
+                    }
+                }
 
                 if changed > 0 {
                     ack_ids.push(ev.id.clone());
@@ -1096,6 +1133,37 @@ impl Database {
         Ok((ack.len(), dups.len()))
     }
 
+    pub fn platform_caption_targets(&self, platform: &str, after: &str) -> Result<Vec<(String, String)>, String> {
+        let conn = self.conn.lock().map_err(|err| err.to_string())?;
+        let mut stmt = conn.prepare(
+            "SELECT id, post_url FROM activities WHERE platform = ?1 AND id > ?2
+             AND event_type IN ('like','unlike','bookmark','unbookmark','repost','unrepost','share')
+             AND post_url IS NOT NULL AND (post_text IS NULL OR trim(post_text) IN ('', post_url, 'Caption unavailable'))
+             ORDER BY id LIMIT 200",
+        ).map_err(|err| err.to_string())?;
+        let rows = stmt.query_map(params![platform, after], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|err| err.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())
+    }
+
+    pub fn update_platform_captions(&self, platform: &str, updates: &[(String, String)]) -> Result<usize, String> {
+        let mut conn = self.conn.lock().map_err(|err| err.to_string())?;
+        let tx = conn.transaction().map_err(|err| err.to_string())?;
+        let mut count = 0;
+        for (id, caption) in updates {
+            let caption = caption.trim();
+            if caption.is_empty() || caption.len() > 12_000 { continue; }
+            count += tx.execute(
+                "UPDATE activities SET post_text = ?1 WHERE platform = ?2 AND id = ?3
+                 AND event_type IN ('like','unlike','bookmark','unbookmark','repost','unrepost','share')
+                 AND ?1 != post_url AND (post_text IS NULL OR trim(post_text) IN ('', post_url, 'Caption unavailable'))",
+                params![caption, platform, id],
+            ).map_err(|err| err.to_string())?;
+        }
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(count)
+    }
+
     pub fn list_missing_x_caption_targets(
         &self,
         limit: usize,
@@ -1319,7 +1387,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let preset = normalize_pacing_preset(pacing_preset);
         let platform = scope.platform.as_str();
-        if !matches!(platform, "x" | "bsky" | "youtube" | "facebook" | "discord") {
+        if !matches!(platform, "x" | "bsky" | "youtube" | "facebook" | "discord" | "instagram") {
             return Err("Unsupported Restoration platform.".into());
         }
         let source_filter = normalize_handle_rs(&scope.source_account);
@@ -2182,6 +2250,16 @@ fn action_order_rank(action: &str) -> i32 {
 
 fn valid_rebuild_url(platform: &str, action: &str, url: &str) -> bool {
     match platform {
+        "instagram" => url.strip_prefix("https://www.instagram.com/").is_some_and(|path| {
+            let parts: Vec<_> = path.trim_end_matches('/').split('/').collect();
+            match parts.as_slice() {
+                [user] if action == "follow" => !user.is_empty() &&
+                    user.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.')),
+                ["p" | "reel" | "tv", id] if action == "like" => !id.is_empty() &&
+                    id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
+                _ => false,
+            }
+        }),
         "discord" => action == "follow" && url.strip_prefix("https://discord.com/users/").is_some_and(crate::discord::snowflake),
         "bsky" => url.strip_prefix("https://bsky.app/profile/").is_some_and(|path| {
             let (account, post) = path.split_once("/post/").unwrap_or((path, ""));
@@ -4252,7 +4330,7 @@ fn migrate_activities_check_constraint(conn: &mut Connection) -> Result<(), Stri
     let Some(sql) = table_sql else {
         return Ok(());
     };
-    if sql.contains("'dislike'") && sql.contains("'undislike'") && sql.contains("'comment'") {
+    if sql.contains("'track'") {
         return Ok(());
     }
 
@@ -4270,7 +4348,7 @@ fn migrate_activities_check_constraint(conn: &mut Connection) -> Result<(), Stri
              CREATE TABLE activities_migrating (
                 id TEXT PRIMARY KEY,
                 platform TEXT NOT NULL DEFAULT 'x',
-                event_type TEXT NOT NULL CHECK(event_type IN ('like','unlike','dislike','undislike','bookmark','unbookmark','follow','unfollow','comment')),
+                event_type TEXT NOT NULL CHECK(event_type IN ('like','unlike','dislike','undislike','bookmark','unbookmark','follow','unfollow','comment','rating','review','interest','collection','share','repost','unrepost','track')),
                 source_origin TEXT NOT NULL CHECK(source_origin IN ('live_extension','archive_import')),
                 account_username TEXT,
                 account_display_name TEXT,
@@ -4327,6 +4405,7 @@ fn is_valid_event_type(s: &str) -> bool {
     matches!(
         s,
         "like" | "unlike" | "dislike" | "undislike" | "bookmark" | "unbookmark" | "follow" | "unfollow" | "comment"
+            | "rating" | "review" | "interest" | "collection" | "share" | "repost" | "unrepost" | "track"
     )
 }
 
@@ -4715,7 +4794,7 @@ fn build_canonical_dedupe_key(
         raw_plat
     };
     let norm_event = event_type.trim().to_ascii_lowercase();
-    if matches!(norm_platform.as_str(), "discord" | "reddit" | "github") {
+    if matches!(norm_platform.as_str(), "discord" | "reddit" | "github" | "instagram" | "pinterest" | "imdb" | "spotify") {
         // Preserve separate transitions and account histories for these platforms.
         return format!("id:{id}");
     }
@@ -4860,31 +4939,73 @@ mod activity_undo_tests {
     use super::*;
 
     #[test]
-    fn reddit_live_and_catch_up_events_appear_in_the_filtered_timeline() {
+    fn imdb_rescan_repairs_existing_titles_and_preserves_their_distinct_ratings() {
+        let dir = std::env::temp_dir().join(format!("memor-imdb-title-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&dir).unwrap();
+        let db = Database::open(&dir).unwrap();
+        let build = |id: &str, event_type: &str, post_text: Option<&str>| -> ActivityEvent {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "dedupeKey": id, "platform": "imdb", "eventType": event_type,
+                "sourceOrigin": "live_extension", "postId": "tt123", "postText": post_text,
+                "postUrl": "https://www.imdb.com/title/tt123/",
+                "capturedAt": "2026-12-31T01:00:00Z"
+            })).unwrap()
+        };
+        db.insert_events_tx(&[
+            build("rate8", "rating", Some("tt123 · 8/10")),
+            build("rate7", "rating", Some("tt123 · 7/10")),
+            build("watchlist", "bookmark", None),
+        ]).unwrap();
+        let mut corrected = build("rate8", "rating", Some("Real Movie · 8/10"));
+        corrected.raw_meta = Some(r#"{"mediaTitle":"Real Movie","rating":8}"#.into());
+        assert_eq!(db.insert_events_tx(&[corrected]).unwrap().1, vec!["rate8"]);
+        let conn = db.conn.lock().unwrap();
+        for (id, expected) in [("rate8", "Real Movie · 8/10"), ("rate7", "Real Movie · 7/10"), ("watchlist", "Real Movie")] {
+            let actual: String = conn.query_row("SELECT post_text FROM activities WHERE id=?1", [id], |row| row.get(0)).unwrap();
+            assert_eq!(actual, expected);
+        }
+        drop(conn);
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn captured_platform_events_appear_in_the_filtered_timeline() {
         let dir = std::env::temp_dir().join(format!("memor-reddit-{:032x}", rand::random::<u128>()));
         fs::create_dir(&dir).unwrap();
         let db = Database::open(&dir).unwrap();
         let events: Vec<ActivityEvent> = [
-            ("live:reddit:vote", "like", "t3_feed"),
-            ("sync:reddit:saved", "bookmark", "t3_saved"),
-            ("reddit:comment:t1_reply", "comment", "t1_reply"),
+            ("reddit", "like", "t3_feed", "https://www.reddit.com/comments/feed/"),
+            ("reddit", "bookmark", "t3_saved", "https://www.reddit.com/comments/saved/"),
+            ("reddit", "comment", "t1_reply", "https://www.reddit.com/comments/feed/_/reply/"),
+            ("instagram", "like", "photo", "https://www.instagram.com/p/photo/"),
+            ("pinterest", "collection", "board", "https://www.pinterest.com/reader/board/"),
+            ("pinterest", "bookmark", "123", "https://www.pinterest.com/pin/123/"),
+            ("imdb", "rating", "tt123", "https://www.imdb.com/title/tt123/"),
+            ("imdb", "review", "rw123", "https://www.imdb.com/review/rw123/"),
+            ("imdb", "interest", "in123", "https://www.imdb.com/interest/in123/"),
         ]
         .into_iter()
-        .map(|(id, event_type, post_id)| serde_json::from_value(serde_json::json!({
-            "id": id, "dedupeKey": id, "platform": "reddit", "eventType": event_type,
+        .map(|(platform, event_type, post_id, url)| serde_json::from_value(serde_json::json!({
+            "id": format!("{platform}:{event_type}:{post_id}"),
+            "dedupeKey": format!("{platform}:{event_type}:{post_id}"),
+            "platform": platform, "eventType": event_type,
             "sourceOrigin": "live_extension", "postId": post_id, "accountUsername": "reader",
-            "postUrl": "https://www.reddit.com/comments/saved/",
+            "postUrl": url,
             "capturedAt": "2026-12-31T01:00:00Z"
         })).unwrap())
         .collect();
-        assert_eq!(db.insert_events_tx(&events).unwrap().0.len(), 3);
-        let result = db.query_activities(&ActivityFilter {
-            platform: "reddit".into(), search: String::new(), event_type: "all".into(),
-            source_origin: "all".into(), username: String::new(), date_from: String::new(),
-            date_to: String::new(), sort_order: "newest".into(), page: 1, page_size: 25,
-        }).unwrap();
-        assert_eq!(result.total_count, 3);
-        assert!(result.items.iter().all(|event| event.platform == "reddit"));
+        assert_eq!(db.insert_events_tx(&events).unwrap().0.len(), events.len());
+        assert_eq!(db.insert_events_tx(&events).unwrap().1.len(), events.len());
+        for (platform, total) in [("reddit", 3), ("instagram", 1), ("pinterest", 2), ("imdb", 3)] {
+            let result = db.query_activities(&ActivityFilter {
+                platform: platform.into(), search: String::new(), event_type: "all".into(),
+                source_origin: "all".into(), username: String::new(), date_from: String::new(),
+                date_to: String::new(), sort_order: "newest".into(), page: 1, page_size: 25,
+            }).unwrap();
+            assert_eq!(result.total_count, total);
+            assert!(result.items.iter().all(|event| event.platform == platform));
+        }
         drop(db);
         fs::remove_dir_all(dir).unwrap();
     }

@@ -209,6 +209,7 @@ export function getActivityDisplayText(ev: ActivityEvent): string {
   if (ev.targetUsername) {
     return `@${ev.targetUsername}`;
   }
+  if (ev.platform === 'instagram' && ev.postUrl && /\/(?:p|reel|tv)\//.test(ev.postUrl)) return 'Caption unavailable';
   if (ev.targetUrl) return ev.targetUrl;
   if (ev.postUrl) return ev.postUrl;
   return 'No post text captured.';
@@ -524,7 +525,7 @@ function normalizeGenericPostUrl(url: string | null | undefined): string | null 
 
 export function buildCanonicalActivityKey(ev: ActivityEvent): string {
   const normPlatform = normalizePlatformId(ev.platform);
-  if (['discord', 'reddit', 'github'].includes(normPlatform)) return `id:${ev.id}`;
+  if (['discord', 'reddit', 'github', 'instagram', 'pinterest', 'imdb', 'spotify'].includes(normPlatform)) return `id:${ev.id}`;
   const normEvent = ev.eventType.trim().toLowerCase();
 
   if (normEvent === 'follow' || normEvent === 'unfollow') {

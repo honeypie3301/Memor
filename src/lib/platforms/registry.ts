@@ -124,6 +124,28 @@ registerSocialPlatform({
   supportedEvents: ['bookmark', 'unbookmark', 'like', 'unlike', 'dislike', 'undislike', 'comment'],
 });
 
+registerSocialPlatform({
+  id: 'instagram', label: 'Instagram', hostPatterns: ['https://instagram.com/*', 'https://www.instagram.com/*'],
+  archiveSupport: false, liveExtensionSupport: true,
+  supportedEvents: ['like', 'bookmark', 'follow', 'comment', 'collection', 'share', 'repost', 'unrepost'],
+});
+registerSocialPlatform({
+  id: 'pinterest', label: 'Pinterest', hostPatterns: ['https://*.pinterest.com/*'],
+  archiveSupport: false, liveExtensionSupport: true,
+  supportedEvents: ['bookmark', 'follow', 'collection'],
+});
+registerSocialPlatform({
+  id: 'imdb', label: 'IMDb', hostPatterns: ['https://imdb.com/*', 'https://www.imdb.com/*'],
+  archiveSupport: false, liveExtensionSupport: true,
+  supportedEvents: ['rating', 'bookmark', 'interest', 'review', 'collection'],
+});
+
+registerSocialPlatform({
+  id: 'spotify', label: 'Spotify', hostPatterns: ['https://open.spotify.com/*'],
+  archiveSupport: false, liveExtensionSupport: true,
+  supportedEvents: ['collection', 'track'],
+});
+
 export function getRegisteredPlatforms(): RegisteredSocialPlatform[] {
   return Array.from(platformRegistry.values());
 }

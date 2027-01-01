@@ -190,7 +190,7 @@ export async function executeSyncCycle({
     await saveStorage({
       lastSyncAt: now,
       lastSyncStatus: interrupted ? 'partial' : 'connected',
-      lastError: interrupted ? 'Some queued events were not acknowledged by desktop.' : null,
+      lastError: interrupted ? 'The desktop did not accept some records. They are still queued. Check that Memor and Memor Sight are up to date.' : null,
       pendingCount: remaining,
     });
 

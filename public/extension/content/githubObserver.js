@@ -31,7 +31,7 @@
         }
         const group = form.closest('details, details-menu, [data-target="subscription-menu.menu"]') || form.parentElement;
         const button = group?.querySelector('summary, button[aria-haspopup="menu"]');
-        const label = (button?.getAttribute('aria-label') || button?.textContent || '').trim();
+        const label = (button?.getAttribute('aria-label') || globalThis.memorControlHints?.label(button) || button?.textContent || '').trim();
         if (/^(?:unwatch|watching)\b/i.test(label)) return true;
         if (/^(?:watch|notifications)\b/i.test(label)) return false;
       }
@@ -93,7 +93,8 @@
       items.set(item.id, item);
     }
     const nextLink = [...document.querySelectorAll('a[rel="next"], .paginate-container a, [aria-label="Pagination"] a')]
-      .find((link) => link.rel === 'next' || /^(?:next|next page)$/i.test((link.getAttribute('aria-label') || link.textContent || '').trim()));
+      .find((link) => link.rel === 'next' || /^(?:next|next page)$/i.test((link.getAttribute('aria-label') ||
+        globalThis.memorControlHints?.label(link) || link.textContent || '').trim()));
     const main = document.querySelector('main, [role="main"]') || document.body;
     const empty = /(?:hasn.t|haven.t|have not) starred any|no starred repositories|doesn.t have any starred repositories/i.test(main?.textContent || '');
     if (!items.size && !empty && document.querySelector('main [aria-busy="true"], turbo-frame[busy]')) return { loading: true };
