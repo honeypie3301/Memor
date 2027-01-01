@@ -34,6 +34,10 @@ interface ActivityViewProps {
   onFilterChange: (next: ActivityFilter) => void;
   onViewOptionsChange: (next: ActivityViewOptions) => void;
   onDeleteIds: (ids: string[]) => Promise<void>;
+  onUndoDelete: () => Promise<void>;
+  undoDeleteCount: number;
+  localDeleteBusy: boolean;
+  localDeleteStatus: string;
   onDeduplicate: () => Promise<DeduplicateResult>;
   onExport: (format: 'json' | 'csv') => Promise<void>;
   onOpenContextMenu: (x: number, y: number, items: ContextMenuItem[]) => void;
@@ -143,7 +147,7 @@ interface ActivityRowProps {
   isSelected: boolean;
   showMeta: boolean;
   truncateText: boolean;
-  onToggleRow: (id: string, checked: boolean) => void;
+  onToggleRow: (id: string, checked: boolean, shiftKey: boolean) => void;
   onContextMenu: (e: React.MouseEvent, ev: ActivityEvent) => void;
 }
 
@@ -170,7 +174,7 @@ const ActivityTableRow = memo(function ActivityTableRow({
       <td className={`${tableCellPad} align-top`}>
         <SharpCheckbox
           checked={isSelected}
-          onChange={(c) => onToggleRow(ev.id, c)}
+          onChange={(checked, shiftKey) => onToggleRow(ev.id, checked, shiftKey)}
           ariaLabel={`Select activity ${ev.id}`}
         />
       </td>
@@ -270,7 +274,7 @@ const ActivityCardItem = memo(function ActivityCardItem({
           <div className="flex items-center gap-2 min-w-0">
             <SharpCheckbox
               checked={isSelected}
-              onChange={(c) => onToggleRow(ev.id, c)}
+              onChange={(checked, shiftKey) => onToggleRow(ev.id, checked, shiftKey)}
               ariaLabel={`Select activity ${ev.id}`}
             />
             <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-neutral-400 min-w-0">
@@ -364,7 +368,7 @@ const ActivityListRow = memo(function ActivityListRow({
       <div className={isUltra ? '' : 'pt-0.5'}>
         <SharpCheckbox
           checked={isSelected}
-          onChange={(c) => onToggleRow(ev.id, c)}
+          onChange={(checked, shiftKey) => onToggleRow(ev.id, checked, shiftKey)}
           ariaLabel={`Select activity ${ev.id}`}
         />
       </div>
@@ -515,11 +519,16 @@ export function ActivityView({
   onFilterChange,
   onViewOptionsChange,
   onDeleteIds,
+  onUndoDelete,
+  undoDeleteCount,
+  localDeleteBusy,
+  localDeleteStatus,
   onDeduplicate,
   onExport,
   onOpenContextMenu,
 }: ActivityViewProps) {
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const selectionAnchor = useRef<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
   const [deduping, setDeduping] = useState(false);
@@ -537,8 +546,9 @@ export function ActivityView({
   }, []);
 
   useEffect(() => {
+    selectionAnchor.current = null;
     setSelectedIds([]);
-  }, [pageData.page, filter.platform, filter.eventType, filter.sourceOrigin, filter.search, filter.username]);
+  }, [pageData.page, filter.platform, filter.eventType, filter.sourceOrigin, filter.search, filter.username, filter.dateFrom, filter.dateTo, filter.sortOrder]);
 
   useEffect(() => {
     const idSet = new Set(pageData.items.map((item) => item.id));
@@ -586,19 +596,28 @@ export function ActivityView({
 
   const toggleSelectAll = useCallback(
     (checked: boolean) => {
+      selectionAnchor.current = null;
       setSelectedIds(checked ? visibleIds : []);
     },
     [visibleIds]
   );
 
-  const toggleRow = useCallback((id: string, checked: boolean) => {
-    setSelectedIds((prev) => {
-      if (checked) {
-        return prev.includes(id) ? prev : [...prev, id];
+  const toggleRow = useCallback((id: string, checked: boolean, shiftKey: boolean) => {
+    const anchorIndex = selectionAnchor.current === null ? -1 : visibleIds.indexOf(selectionAnchor.current);
+    const clickedIndex = visibleIds.indexOf(id);
+    const range = shiftKey && anchorIndex >= 0 && clickedIndex >= 0
+      ? visibleIds.slice(Math.min(anchorIndex, clickedIndex), Math.max(anchorIndex, clickedIndex) + 1)
+      : [id];
+    if (!shiftKey || anchorIndex < 0) selectionAnchor.current = id;
+    setSelectedIds((previous) => {
+      const selected = new Set(previous);
+      for (const recordId of range) {
+        if (checked) selected.add(recordId);
+        else selected.delete(recordId);
       }
-      return prev.filter((item) => item !== id);
+      return [...selected];
     });
-  }, []);
+  }, [visibleIds]);
 
   const copyText = useCallback(async (val: string, label: string) => {
     try {
@@ -643,7 +662,7 @@ export function ActivityView({
         },
         {
           id: 'delete-row',
-          label: 'Delete Record',
+          label: 'Delete record locally',
           separatorBefore: true,
           onSelect: () => {
             void onDeleteIdsRef.current([ev.id]);
@@ -677,14 +696,22 @@ export function ActivityView({
             {pageData.totalCount.toLocaleString()} matching records · Page {pageData.page} of{' '}
             {pageData.totalPages}
             {notice ? ` · ${notice}` : ''}
+            {localDeleteStatus && <span role="status"> · {localDeleteStatus}</span>}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {undoDeleteCount > 0 && (
+            <button type="button" disabled={localDeleteBusy} onClick={() => void onUndoDelete()}
+              className="h-8 px-2.5 border border-neutral-800 bg-black text-xs text-neutral-200 hover:border-neutral-500 hover:text-white disabled:opacity-40 cursor-pointer">
+              Undo local delete ({undoDeleteCount})
+            </button>
+          )}
           {selectedIds.length > 0 && (
             <button
               type="button"
-              onClick={() => onDeleteIds(selectedIds)}
+              disabled={localDeleteBusy}
+              onClick={() => void onDeleteIds(selectedIds)}
               className="h-8 px-2.5 border border-neutral-800 bg-black text-xs text-neutral-200 hover:border-neutral-500 hover:text-white inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />

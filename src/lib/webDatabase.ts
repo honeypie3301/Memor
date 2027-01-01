@@ -390,17 +390,40 @@ export async function webQueryActivities(filter: ActivityFilter): Promise<Activi
   return filterAndPaginateActivities(events, filter);
 }
 
-export async function webDeleteActivities(ids: string[]): Promise<number> {
+export async function webDeleteActivities(ids: string[]): Promise<ActivityEvent[]> {
   await ensureWebSeeded();
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_ACTIVITIES, 'readwrite');
     const store = tx.objectStore(STORE_ACTIVITIES);
-    for (const id of ids) {
-      store.delete(id);
+    const removed: ActivityEvent[] = [];
+    for (const id of new Set(ids)) {
+      const request = store.get(id);
+      request.onsuccess = () => {
+        if (!request.result) return;
+        removed.push(request.result);
+        store.delete(id);
+      };
     }
-    tx.oncomplete = () => resolve(ids.length);
-    tx.onerror = () => reject(tx.error);
+    tx.oncomplete = () => resolve(removed);
+    tx.onabort = () => reject(tx.error || new Error('Could not delete the selected records.'));
+  });
+}
+
+export async function webUndoActivityDeletion(events: ActivityEvent[]): Promise<number> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_ACTIVITIES, 'readwrite');
+    const store = tx.objectStore(STORE_ACTIVITIES);
+    const request = store.getAll();
+    let restored = 0;
+    request.onsuccess = () => {
+      const { inserted } = deduplicateActivities(request.result, events);
+      for (const event of inserted) store.add(event);
+      restored = inserted.length;
+    };
+    tx.oncomplete = () => resolve(restored);
+    tx.onabort = () => reject(tx.error || new Error('Could not undo the deletion.'));
   });
 }
 

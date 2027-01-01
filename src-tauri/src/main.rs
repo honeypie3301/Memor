@@ -72,9 +72,15 @@ fn query_activities(
 }
 
 #[tauri::command]
-fn delete_activities(state: State<'_, AppState>, ids: Vec<String>) -> Result<usize, String> {
+fn delete_activities(state: State<'_, AppState>, ids: Vec<String>) -> Result<Vec<ActivityEvent>, String> {
     state.db.delete_activities(&ids)
 }
+
+#[tauri::command]
+fn undo_activity_deletion(state: State<'_, AppState>, events: Vec<ActivityEvent>) -> Result<usize, String> {
+    state.db.undo_activity_deletion(&events)
+}
+
 
 #[tauri::command]
 fn deduplicate_activities(state: State<'_, AppState>) -> Result<DeduplicateResult, String> {
@@ -409,6 +415,30 @@ fn restore_database(state: State<'_, AppState>) -> Result<Option<RestoreResult>,
         restored,
         duplicates,
     }))
+}
+
+#[tauri::command]
+fn reveal_database_file(state: State<'_, AppState>) -> Result<(), String> {
+    let path = &state.db.path;
+    if !path.is_file() {
+        return Err("The database file could not be found.".into());
+    }
+
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg("/select,")
+            .arg(path)
+            .spawn()
+            .map_err(|err| format!("Could not open File Explorer: {err}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let folder = path.parent().ok_or("The database folder could not be found.")?;
+        open::that(folder).map_err(|err| format!("Could not open the database folder: {err}"))
+    }
 }
 
 #[tauri::command]
@@ -1109,6 +1139,7 @@ fn main() {
             get_stats,
             query_activities,
             delete_activities,
+            undo_activity_deletion,
             deduplicate_activities,
             pick_and_import_archive,
             get_import_runs,
@@ -1116,6 +1147,7 @@ fn main() {
             backup_database,
             restore_database,
             get_database_info,
+            reveal_database_file,
             check_db_integrity,
             detect_browsers,
             stage_extension,

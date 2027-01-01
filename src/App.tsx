@@ -239,6 +239,10 @@ export default function App() {
   const [stats, setStats] = useState<ActivityStats>(EMPTY_STATS);
   const [recentActivities, setRecentActivities] = useState<ActivityEvent[]>([]);
   const [activityPage, setActivityPage] = useState<ActivityPage>(EMPTY_PAGE);
+  const [lastLocalDeletion, setLastLocalDeletion] = useState<ActivityEvent[]>([]);
+  const [localDeleteStatus, setLocalDeleteStatus] = useState('');
+  const [localDeleteBusy, setLocalDeleteBusy] = useState(false);
+  const localDeleteLock = useRef(false);
   const [activityLoading, setActivityLoading] = useState(false);
   const [importRuns, setImportRuns] = useState<ImportRun[]>([]);
   const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
@@ -422,10 +426,34 @@ export default function App() {
     setRoute('landing');
   };
 
-  const handleDeleteIds = async (ids: string[]) => {
-    await desktopBridge.deleteActivities(ids);
-    await Promise.all([refreshAll(), refreshActivities(filter)]);
+  const runLocalChange = async (change: () => Promise<void>) => {
+    if (localDeleteLock.current) return;
+    localDeleteLock.current = true;
+    setLocalDeleteBusy(true);
+    try {
+      await change();
+      await Promise.all([refreshAll(), refreshActivities(filter)]);
+    } catch (error) {
+      setLocalDeleteStatus(error instanceof Error ? error.message : String(error));
+    } finally {
+      localDeleteLock.current = false;
+      setLocalDeleteBusy(false);
+    }
   };
+
+  const handleDeleteIds = (ids: string[]) => runLocalChange(async () => {
+    const removed = await desktopBridge.deleteActivities(ids);
+    if (removed.length === 0) return;
+    setLastLocalDeletion(removed);
+    setLocalDeleteStatus(`Deleted ${removed.length} locally`);
+  });
+
+  const handleUndoDelete = () => runLocalChange(async () => {
+    const restored = await desktopBridge.undoActivityDeletion(lastLocalDeletion);
+    setLastLocalDeletion([]);
+    const alreadyPresent = lastLocalDeletion.length - restored;
+    setLocalDeleteStatus(`Restored ${restored}${alreadyPresent > 0 ? `, ${alreadyPresent} already present` : ''}`);
+  });
 
   const handleDeduplicateActivities = async (): Promise<DeduplicateResult> => {
     const res = await desktopBridge.deduplicateActivities();
@@ -656,6 +684,10 @@ export default function App() {
                     onFilterChange={setFilter}
                     onViewOptionsChange={setViewOptions}
                     onDeleteIds={handleDeleteIds}
+                    onUndoDelete={handleUndoDelete}
+                    undoDeleteCount={lastLocalDeletion.length}
+                    localDeleteBusy={localDeleteBusy}
+                    localDeleteStatus={localDeleteStatus}
                     onDeduplicate={handleDeduplicateActivities}
                     onExport={handleExportFiltered}
                     onOpenContextMenu={openContextMenu}

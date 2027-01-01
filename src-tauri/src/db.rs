@@ -21,6 +21,37 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use zip::ZipArchive;
 
+const INSERT_ACTIVITY_SQL: &str = "INSERT OR IGNORE INTO activities (
+        id, platform, event_type, source_origin, account_username, account_display_name,
+        post_id, post_url, post_text, post_author_handle, post_author_name,
+        target_username, target_display_name, target_url,
+        activity_at, captured_at, source_browser, dedupe_key, raw_meta
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)";
+
+fn insert_activity(stmt: &mut rusqlite::Statement<'_>, ev: &ActivityEvent, platform: &str) -> rusqlite::Result<usize> {
+    stmt.execute(params![
+        ev.id,
+        platform,
+        ev.event_type,
+        ev.source_origin,
+        ev.account_username,
+        ev.account_display_name,
+        ev.post_id,
+        ev.post_url,
+        ev.post_text,
+        ev.post_author_handle,
+        ev.post_author_name,
+        ev.target_username,
+        ev.target_display_name,
+        ev.target_url,
+        ev.activity_at,
+        ev.captured_at,
+        ev.source_browser,
+        ev.dedupe_key,
+        ev.raw_meta,
+                    ])
+}
+
 pub struct Database {
     pub path: PathBuf,
     conn: Mutex<Connection>,
@@ -212,12 +243,7 @@ impl Database {
         {
             let mut stmt = tx
                 .prepare_cached(
-                    "INSERT OR IGNORE INTO activities (
-                        id, platform, event_type, source_origin, account_username, account_display_name,
-                        post_id, post_url, post_text, post_author_handle, post_author_name,
-                        target_username, target_display_name, target_url,
-                        activity_at, captured_at, source_browser, dedupe_key, raw_meta
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                    INSERT_ACTIVITY_SQL,
                 )
                 .map_err(|e| format!("Prepare failed: {e}"))?;
 
@@ -353,28 +379,7 @@ impl Database {
                     }
                 }
 
-                let changed = stmt
-                    .execute(params![
-                        ev.id,
-                        normalized_platform,
-                        ev.event_type,
-                        ev.source_origin,
-                        ev.account_username,
-                        ev.account_display_name,
-                        ev.post_id,
-                        ev.post_url,
-                        ev.post_text,
-                        ev.post_author_handle,
-                        ev.post_author_name,
-                        ev.target_username,
-                        ev.target_display_name,
-                        ev.target_url,
-                        ev.activity_at,
-                        ev.captured_at,
-                        ev.source_browser,
-                        ev.dedupe_key,
-                        ev.raw_meta,
-                    ])
+                let changed = insert_activity(&mut stmt, ev, &normalized_platform)
                     .map_err(|e| format!("Insert failed: {e}"))?;
 
                 if changed > 0 {
@@ -625,23 +630,41 @@ impl Database {
         Ok(items)
     }
 
-    pub fn delete_activities(&self, ids: &[String]) -> Result<usize, String> {
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        let mut conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let tx = conn.transaction().map_err(|e| format!("Tx failed: {e}"))?;
-        let mut deleted = 0usize;
+    pub fn delete_activities(&self, ids: &[String]) -> Result<Vec<ActivityEvent>, String> {
+        let mut conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_owned())?;
+        let tx = conn.transaction().map_err(|err| err.to_string())?;
+        let mut removed = Vec::new();
         {
-            let mut stmt = tx
-                .prepare_cached("DELETE FROM activities WHERE id = ?1")
-                .map_err(|e| format!("Prepare failed: {e}"))?;
+            let mut stmt = tx.prepare_cached(
+                "DELETE FROM activities WHERE id = ?1
+                 RETURNING id, platform, event_type, source_origin, account_username, account_display_name,
+                     post_id, post_url, post_text, post_author_handle, post_author_name, target_username,
+                     target_display_name, target_url, activity_at, captured_at, source_browser, dedupe_key, raw_meta",
+            ).map_err(|err| err.to_string())?;
             for id in ids {
-                deleted += stmt.execute(params![id]).unwrap_or(0);
+                let mut rows = stmt.query([id]).map_err(|err| err.to_string())?;
+                if let Some(row) = rows.next().map_err(|err| err.to_string())? {
+                    removed.push(map_activity_row(row).map_err(|err| err.to_string())?);
+                    rows.next().map_err(|err| err.to_string())?;
+                }
             }
         }
-        tx.commit().map_err(|e| format!("Commit failed: {e}"))?;
-        Ok(deleted)
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(removed)
+    }
+
+    pub fn undo_activity_deletion(&self, events: &[ActivityEvent]) -> Result<usize, String> {
+        let mut conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_owned())?;
+        let tx = conn.transaction().map_err(|err| err.to_string())?;
+        let mut count = 0;
+        {
+            let mut stmt = tx.prepare_cached(INSERT_ACTIVITY_SQL).map_err(|err| err.to_string())?;
+            for event in events {
+                count += insert_activity(&mut stmt, event, &event.platform).map_err(|err| err.to_string())?;
+            }
+        }
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(count)
     }
 
     pub fn deduplicate_all_activities(&self) -> Result<DeduplicateResult, String> {
@@ -4803,3 +4826,30 @@ fn merge_dedupe_metadata(winner: &mut DedupeSurvivor, donor: &DedupeSurvivor) {
 }
 
 
+
+#[cfg(test)]
+mod activity_undo_tests {
+    use super::*;
+
+    #[test]
+    fn local_delete_returns_only_removed_rows_and_undo_preserves_existing_records() {
+        let dir = std::env::temp_dir().join(format!("memor-undo-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&dir).unwrap();
+        let db = Database::open(&dir).unwrap();
+        let record: ActivityEvent = serde_json::from_value(serde_json::json!({
+            "id": "message", "platform": "discord", "eventType": "comment",
+            "sourceOrigin": "live_extension", "postId": "123", "postText": "original",
+            "capturedAt": "2026-12-31T00:00:00Z", "dedupeKey": "discord:message:123"
+        })).unwrap();
+        assert_eq!(db.insert_events_tx(std::slice::from_ref(&record)).unwrap().0.len(), 1);
+        let removed = db.delete_activities(&["message".into(), "missing".into(), "message".into()]).unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].post_text, record.post_text);
+        assert_eq!(db.undo_activity_deletion(&removed).unwrap(), 1);
+        assert_eq!(db.undo_activity_deletion(&removed).unwrap(), 0);
+        let deleted_again = db.delete_activities(&["message".into()]).unwrap();
+        assert_eq!(deleted_again[0].captured_at, record.captured_at);
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

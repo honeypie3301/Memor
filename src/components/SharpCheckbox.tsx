@@ -2,7 +2,7 @@ import { Check } from 'lucide-react';
 
 interface SharpCheckboxProps {
   checked: boolean;
-  onChange: (checked: boolean) => void;
+  onChange: (checked: boolean, shiftKey: boolean) => void;
   label?: string;
   ariaLabel?: string;
   bordered?: boolean;
@@ -35,7 +35,7 @@ export function SharpCheckbox({
       disabled={disabled}
       onClick={(e) => {
         e.stopPropagation();
-        onChange(!checked);
+        onChange(!checked, e.shiftKey);
       }}
       className={`${baseClass} ${className}`}
     >

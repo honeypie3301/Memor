@@ -6,6 +6,7 @@ import {
   webClearXCaptionBackfillRequest,
   webDeduplicateAllActivities,
   webDeleteActivities,
+  webUndoActivityDeletion,
   webExportActivities,
   webGetBridgeConfig,
   webGetBrowsers,
@@ -35,6 +36,7 @@ import {
   webUpdateRebuildOptions,
 } from './lib/webDatabase';
 import type {
+  ActivityEvent,
   ActivityFilter,
   ActivityPage,
   ActivityStats,
@@ -140,11 +142,17 @@ export const desktopBridge = {
     return webQueryActivities(filter);
   },
 
-  async deleteActivities(ids: string[]): Promise<number> {
+  async deleteActivities(ids: string[]): Promise<ActivityEvent[]> {
     if (isTauriRuntime()) {
-      return tauriInvoke<number>('delete_activities', { ids });
+      return tauriInvoke<ActivityEvent[]>('delete_activities', { ids });
     }
     return webDeleteActivities(ids);
+  },
+
+  async undoActivityDeletion(events: ActivityEvent[]): Promise<number> {
+    return isTauriRuntime()
+      ? tauriInvoke<number>('undo_activity_deletion', { events })
+      : webUndoActivityDeletion(events);
   },
 
   async deduplicateActivities(): Promise<DeduplicateResult> {
@@ -370,6 +378,10 @@ export const desktopBridge = {
   async restoreDatabaseWeb(file: File): Promise<{ restored: number; duplicates: number }> {
     const text = await file.text();
     return webRestoreFromJsonBackup(text);
+  },
+
+  async revealDatabaseFile(): Promise<void> {
+    await tauriInvoke('reveal_database_file');
   },
 
   async getDatabaseInfo(): Promise<DatabaseInfo> {

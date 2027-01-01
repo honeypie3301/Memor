@@ -96,7 +96,18 @@ export function SettingsView({
         <div className="divide-y divide-neutral-900 font-mono text-xs">
           <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 sm:gap-4">
             <span className="text-neutral-500 shrink-0">Location</span>
-            <span className="text-neutral-200 break-all text-left sm:text-right">{dbInfo.dbPath}</span>
+            {isDesktop && dbInfo.dbPath ? (
+              <button
+                type="button"
+                title="Show database file in File Explorer"
+                onClick={() => void desktopBridge.revealDatabaseFile().catch((error) => setStatusMsg(String(error)))}
+                className="text-neutral-200 break-all text-left sm:text-right underline underline-offset-2 decoration-neutral-700 hover:decoration-white hover:text-white cursor-pointer"
+              >
+                {dbInfo.dbPath}
+              </button>
+            ) : (
+              <span className="text-neutral-200 break-all text-left sm:text-right">{dbInfo.dbPath}</span>
+            )}
           </div>
           <div className="px-4 py-3 flex justify-between gap-4">
             <span className="text-neutral-500">Storage Size</span>
